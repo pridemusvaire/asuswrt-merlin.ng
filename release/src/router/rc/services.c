@@ -2106,45 +2106,6 @@ void start_dnsmasq(void)
 	fprintf(fp,"dhcp-name-match=set:wpad-ignore,wpad\n"
 		   "dhcp-ignore-names=tag:wpad-ignore\n");
 
-#ifdef RTCONFIG_DNSSEC
-#ifdef RTCONFIG_DNSPRIVACY
-	if (nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
-		fprintf(fp, "proxy-dnssec\n");
-	} else
-#endif
-	if (nvram_get_int("dnssec_enable")) {
-		fprintf(fp, "trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
-		            "dnssec\n");
-
-		/* If NTP isn't set yet, wait until rc's ntp signals us to start validating time */
-		if (!nvram_get_int("ntp_ready"))
-			fprintf(fp, "dnssec-no-timecheck\n");
-
-		if (nvram_match("dnssec_check_unsigned_x", "0"))
-			fprintf(fp, "dnssec-check-unsigned=no\n");
-	}
-#endif
-	if (nvram_match("dns_norebind", "1"))
-		fprintf(fp, "stop-dns-rebind\n");
-
-	/* Instruct clients like Firefox to not auto-enable DoH */
-	n = nvram_get_int("dns_priv_override");
-	if ((n == 1) ||
-	    (n == 0 && (
-#ifdef RTCONFIG_DNSPRIVACY
-	       nvram_get_int("dnspriv_enable") ||
-#endif
-	       (nvram_get_int("dnsfilter_enable_x") && nvram_get_int("dnsfilter_mode")) )	// DNSFilter enabled in Global mode
-	    )
-	) {
-
-		fprintf(fp, "address=/use-application-dns.net/\n");
-	}
-
-	/* Protect against VU#598349 */
-	fprintf(fp,"dhcp-name-match=set:wpad-ignore,wpad\n"
-		   "dhcp-ignore-names=tag:wpad-ignore\n");
-
 	/* dhcp-script */
 	fprintf(fp, "dhcp-script=/sbin/dhcpc_lease\n");
 #if defined(RTCONFIG_AMAS)
