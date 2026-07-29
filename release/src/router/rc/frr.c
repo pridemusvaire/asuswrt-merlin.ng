@@ -29,6 +29,28 @@
 #define FRR_DAEMON_GROUP	"nobody"
 #define FRR_STDERR_LOG_FILE	"/tmp/frr-start.stderr.log"
 
+/*
+ * These markers delimit protocol-specific WebUI-managed blocks inside frr.conf.
+ * - Content between START and AUTO_END is auto-generated and will be replaced on UI Apply
+ * - Content between AUTO_END and END is user hand-edits within the block (preserved unless force_regen=1)
+ * - Everything outside markers is always preserved across UI applies
+ */
+#define FRR_BGP_BLOCK_START	"! ### ASUSWRT-MERLIN-BGP-START ###"
+#define FRR_BGP_AUTO_END	"! ### ASUSWRT-MERLIN-BGP-AUTO-END ###"
+#define FRR_BGP_BLOCK_END	"! ### ASUSWRT-MERLIN-BGP-END ###"
+
+#define FRR_OSPF_BLOCK_START	"! ### ASUSWRT-MERLIN-OSPF-START ###"
+#define FRR_OSPF_AUTO_END	"! ### ASUSWRT-MERLIN-OSPF-AUTO-END ###"
+#define FRR_OSPF_BLOCK_END	"! ### ASUSWRT-MERLIN-OSPF-END ###"
+
+#define FRR_BFD_BLOCK_START	"! ### ASUSWRT-MERLIN-BFD-START ###"
+#define FRR_BFD_AUTO_END	"! ### ASUSWRT-MERLIN-BFD-AUTO-END ###"
+#define FRR_BFD_BLOCK_END	"! ### ASUSWRT-MERLIN-BFD-END ###"
+
+#define FRR_ACL_BLOCK_START	"! ### ASUSWRT-MERLIN-ACL-START ###"
+#define FRR_ACL_AUTO_END	"! ### ASUSWRT-MERLIN-ACL-AUTO-END ###"
+#define FRR_ACL_BLOCK_END	"! ### ASUSWRT-MERLIN-ACL-END ###"
+
 static const char *frr_get_config_dir(char *buf, size_t len);
 
 static int frr_exec_script_capture_stderr(const char *script, const char *action,
@@ -357,7 +379,454 @@ static void frr_create_dirs(void)
 	chmod(cfg_dir, 0755);
 }
 
-/* Write default configuration files if they don't exist */
+/*
+ * Write the auto-generated BGP configuration block.
+ * Content between START and AUTO_END is replaced on every UI Apply.
+ * User can add custom BGP config after AUTO_END, within the block.
+ */
+static void frr_write_bgp_block(FILE *fp, const char *lan_ip)
+{
+	fprintf(fp, "%s\n", FRR_BGP_BLOCK_START);
+	fprintf(fp, "!\n");
+
+	if (nvram_match("frr_bgp_enable", "1")) {
+		char *bgp_as        = nvram_safe_get("frr_bgp_as");
+		char *bgp_neighbor  = nvram_safe_get("frr_bgp_neighbor");
+		char *bgp_neighbor_as   = nvram_safe_get("frr_bgp_neighbor_as");
+		char *bgp_neighbor_desc = nvram_safe_get("frr_bgp_neighbor_desc");
+		char *bgp_networks  = nvram_safe_get("frr_bgp_networks");
+
+		if (*bgp_as) {
+			char *neighbor_list = NULL, *neighbor_as_list = NULL;
+			char *neighbor_desc_list = NULL, *activate_list = NULL;
+
+			fprintf(fp, "router bgp %s\n", bgp_as);
+			fprintf(fp, " bgp router-id %s\n", lan_ip);
+
+			if (*bgp_neighbor && *bgp_neighbor_as) {
+				char *n_cur, *a_cur, *d_cur;
+				char *tok_ip, *tok_as, *tok_desc;
+
+				fprintf(fp, " !\n");
+				neighbor_list      = strdup(bgp_neighbor);
+				neighbor_as_list   = strdup(bgp_neighbor_as);
+				neighbor_desc_list = strdup(bgp_neighbor_desc);
+
+				if (neighbor_list && neighbor_as_list) {
+					n_cur = neighbor_list;
+					a_cur = neighbor_as_list;
+					d_cur = neighbor_desc_list;
+
+					while ((tok_ip = strsep(&n_cur, ">")) != NULL &&
+					       (tok_as = strsep(&a_cur, ">")) != NULL) {
+						tok_desc = d_cur ? strsep(&d_cur, ">") : NULL;
+						if (!*tok_ip || !*tok_as)
+							continue;
+						fprintf(fp, " neighbor %s remote-as %s\n", tok_ip, tok_as);
+						if (tok_desc && *tok_desc)
+							fprintf(fp, " neighbor %s description %s\n", tok_ip, tok_desc);
+					}
+				}
+
+				fprintf(fp, " !\n");
+				fprintf(fp, " address-family ipv4 unicast\n");
+
+				if (*bgp_networks) {
+					char *netlist = strdup(bgp_networks);
+					char *nc = netlist, *net;
+					while (nc && (net = strsep(&nc, " \t\r\n")) != NULL) {
+						if (*net) fprintf(fp, "  network %s\n", net);
+					}
+					free(netlist);
+				}
+
+				activate_list = strdup(bgp_neighbor);
+				if (activate_list) {
+					char *ac = activate_list, *aip;
+					while ((aip = strsep(&ac, ">")) != NULL) {
+						if (*aip) fprintf(fp, "  neighbor %s activate\n", aip);
+					}
+					free(activate_list);
+				}
+
+				fprintf(fp, " exit-address-family\n");
+				free(neighbor_list);
+				free(neighbor_as_list);
+				free(neighbor_desc_list);
+			}
+			fprintf(fp, "!\n");
+		}
+	}
+
+	fprintf(fp, "%s\n", FRR_BGP_AUTO_END);
+	fprintf(fp, "! User custom BGP config can be added here\n");
+	fprintf(fp, "%s\n", FRR_BGP_BLOCK_END);
+	fprintf(fp, "!\n");
+}
+
+/*
+ * Write the auto-generated OSPF configuration block.
+ */
+static void frr_write_ospf_block(FILE *fp, const char *lan_ip, const char *wan_if)
+{
+	fprintf(fp, "%s\n", FRR_OSPF_BLOCK_START);
+	fprintf(fp, "!\n");
+
+	if (nvram_match("frr_ospf_enable", "1")) {
+		char *ospf_area     = nvram_safe_get("frr_ospf_area");
+		char *ospf_networks = nvram_safe_get("frr_ospf_networks");
+
+		if (!*ospf_area) ospf_area = "0";
+
+		fprintf(fp, "router ospf\n");
+		fprintf(fp, " ospf router-id %s\n", lan_ip);
+		fprintf(fp, " log-adjacency-changes\n");
+		fprintf(fp, " !\n");
+
+		if (*ospf_networks) {
+			char *nl = strdup(ospf_networks), *nc = nl, *net;
+			while (nc && (net = strsep(&nc, " \t\r\n>")) != NULL) {
+				if (*net) fprintf(fp, " network %s area %s\n", net, ospf_area);
+			}
+			free(nl);
+		} else {
+			fprintf(fp, " network 0.0.0.0/0 area %s\n", ospf_area);
+		}
+
+		fprintf(fp, " !\n");
+#if !defined(BLUECAVE)
+		fprintf(fp, " passive-interface vlan2\n");
+		fprintf(fp, " passive-interface vlan3\n");
+#else
+		fprintf(fp, " passive-interface eth1.2\n");
+		fprintf(fp, " passive-interface eth1.3\n");
+#endif
+		if (wan_if && *wan_if)
+			fprintf(fp, " passive-interface %s\n", wan_if);
+		fprintf(fp, "!\n");
+	}
+
+	fprintf(fp, "%s\n", FRR_OSPF_AUTO_END);
+	fprintf(fp, "! User custom OSPF config can be added here\n");
+	fprintf(fp, "%s\n", FRR_OSPF_BLOCK_END);
+	fprintf(fp, "!\n");
+}
+
+/*
+ * Write the auto-generated BFD configuration block.
+ */
+static void frr_write_bfd_block(FILE *fp)
+{
+	fprintf(fp, "%s\n", FRR_BFD_BLOCK_START);
+	fprintf(fp, "!\n");
+
+	if (nvram_match("frr_bfd_enable", "1")) {
+		char *bfd_peer = nvram_safe_get("frr_bfd_peer");
+		char *bfd_tx   = nvram_safe_get("frr_bfd_tx");
+		char *bfd_rx   = nvram_safe_get("frr_bfd_rx");
+
+		fprintf(fp, "bfd\n");
+		if (*bfd_peer) {
+			int tx_ms = atoi(bfd_tx);
+			int rx_ms = atoi(bfd_rx);
+			fprintf(fp, " peer %s\n", bfd_peer);
+			if (rx_ms > 0 && rx_ms != 300)
+				fprintf(fp, "  receive-interval %d\n", rx_ms);
+			if (tx_ms > 0 && tx_ms != 300)
+				fprintf(fp, "  transmit-interval %d\n", tx_ms);
+			fprintf(fp, " !\n");
+		}
+		fprintf(fp, "!\n");
+	}
+
+	fprintf(fp, "%s\n", FRR_BFD_AUTO_END);
+	fprintf(fp, "! User custom BFD config can be added here\n");
+	fprintf(fp, "%s\n", FRR_BFD_BLOCK_END);
+	fprintf(fp, "!\n");
+}
+
+/*
+ * Write the auto-generated ACL and line vty configuration block.
+ */
+static void frr_write_acl_block(FILE *fp)
+{
+	fprintf(fp, "%s\n", FRR_ACL_BLOCK_START);
+	fprintf(fp, "!\n");
+	fprintf(fp, "access-list vty permit 127.0.0.0/8\n");
+	if (nvram_match("frr_allow_lan", "1")) {
+		char *lip = nvram_safe_get("lan_ipaddr");
+		char *lnm = nvram_safe_get("lan_netmask");
+		if (*lip && *lnm)
+			fprintf(fp, "access-list vty permit %s/%s\n", lip, lnm);
+	}
+	fprintf(fp, "access-list vty deny any\n");
+	fprintf(fp, "line vty\n");
+	fprintf(fp, " access-class vty\n");
+	fprintf(fp, " exec-timeout 0 0\n");
+	fprintf(fp, "!\n");
+	fprintf(fp, "%s\n", FRR_ACL_AUTO_END);
+	fprintf(fp, "! User custom ACL rules can be added here\n");
+	fprintf(fp, "%s\n", FRR_ACL_BLOCK_END);
+	fprintf(fp, "!\n");
+}
+
+/*
+ * Merge multi-block UI-managed sections into conf_path.
+ *
+ * Protocol blocks (BGP, OSPF, BFD, ACL) each have three sections:
+ * - START marker: beginning of block
+ * - AUTO_END marker: end of auto-generated section
+ * - END marker: end of block
+ *
+ * On normal Apply (force_regen=0):
+ *   - Replace auto-generated section (between START and AUTO_END)
+ *   - Preserve user additions (between AUTO_END and END)
+ * On Force Regen (force_regen=1):
+ *   - Replace entire block (between START and END)
+ * If block doesn't exist:
+ *   - Append new block
+ *
+ * Everything outside blocks is always preserved.
+ */
+static void frr_merge_ui_into_conf(const char *conf_path,
+		const char *lan_ip, const char *wan_if,
+		const char *frr_passwd, const char *frr_enpasswd,
+		const char *hostname, int force_regen)
+{
+	FILE *fp;
+	char *buf = NULL;
+	long fsize;
+
+	fp = fopen(conf_path, "r");
+	if (!fp) {
+		/* File does not exist — create from scratch */
+		fp = fopen(conf_path, "w");
+		if (!fp) return;
+		fprintf(fp, "!\n! FRR configuration — managed by AsusWRT-Merlin WebUI\n");
+		fprintf(fp, "! Blocks marked with ###ASUSWRT-MERLIN-*-START/END### are UI-managed\n");
+		fprintf(fp, "! User additions within blocks after ###-AUTO-END### are preserved\n");
+		fprintf(fp, "!\n");
+		fprintf(fp, "frr version 8.1\n");
+		fprintf(fp, "frr defaults traditional\n");
+		fprintf(fp, "hostname %s\n", hostname);
+		fprintf(fp, "password %s\n", frr_passwd);
+		fprintf(fp, "enable password %s\n", frr_enpasswd);
+		fprintf(fp, "!\n");
+		fprintf(fp, "log syslog informational\n");
+		fprintf(fp, "!\n");
+		fprintf(fp, "service integrated-vtysh-config\n");
+		fprintf(fp, "!\n");
+		frr_write_bgp_block(fp, lan_ip);
+		frr_write_ospf_block(fp, lan_ip, wan_if);
+		frr_write_bfd_block(fp);
+		frr_write_acl_block(fp);
+		append_custom_config("frr.conf", fp);
+		fclose(fp);
+		chmod(conf_path, 0644);
+		return;
+	}
+
+	/* Read entire existing file */
+	fseek(fp, 0, SEEK_END);
+	fsize = ftell(fp);
+	rewind(fp);
+
+	if (fsize > 0)
+		buf = malloc(fsize + 1);
+
+	if (!buf || fsize <= 0 || (long)fread(buf, 1, fsize, fp) != fsize) {
+		fclose(fp);
+		free(buf);
+		/* Fall back to creating fresh file */
+		fp = fopen(conf_path, "w");
+		if (!fp) return;
+		fprintf(fp, "!\n! FRR configuration — managed by AsusWRT-Merlin WebUI\n");
+		fprintf(fp, "! Blocks marked with ###ASUSWRT-MERLIN-*-START/END### are UI-managed\n");
+		fprintf(fp, "! User additions within blocks after ###-AUTO-END### are preserved\n");
+		fprintf(fp, "!\n");
+		fprintf(fp, "frr version 8.1\n");
+		fprintf(fp, "frr defaults traditional\n");
+		fprintf(fp, "hostname %s\n", hostname);
+		fprintf(fp, "password %s\n", frr_passwd);
+		fprintf(fp, "enable password %s\n", frr_enpasswd);
+		fprintf(fp, "!\n");
+		fprintf(fp, "log syslog informational\n");
+		fprintf(fp, "!\n");
+		fprintf(fp, "service integrated-vtysh-config\n");
+		fprintf(fp, "!\n");
+		frr_write_bgp_block(fp, lan_ip);
+		frr_write_ospf_block(fp, lan_ip, wan_if);
+		frr_write_bfd_block(fp);
+		frr_write_acl_block(fp);
+		append_custom_config("frr.conf", fp);
+		fclose(fp);
+		chmod(conf_path, 0644);
+		return;
+	}
+
+	fclose(fp);
+	buf[fsize] = '\0';
+
+	/* For simplicity and robustness, rewrite the entire file from scratch,
+	 * but preserve user additions within blocks (after AUTO_END markers)
+	 * and everything outside blocks.
+	 *
+	 * Strategy: Process input sequentially, writing output and substituting
+	 * auto-generated sections with fresh ones from NVRAM.
+	 */
+	FILE *out = fopen(conf_path, "w");
+	if (!out) {
+		free(buf);
+		return;
+	}
+
+	char *p = buf;
+	char *bgp_start = strstr(buf, FRR_BGP_BLOCK_START);
+	char *ospf_start = strstr(buf, FRR_OSPF_BLOCK_START);
+	char *bfd_start = strstr(buf, FRR_BFD_BLOCK_START);
+	char *acl_start = strstr(buf, FRR_ACL_BLOCK_START);
+
+	/* Find which block comes first */
+	#define MIN_PTR(a, b) ((a && b) ? (a < b ? a : b) : (a ? a : b))
+	char *next_block = NULL;
+
+	/* Copy content before first block */
+	next_block = bgp_start;
+	next_block = MIN_PTR(next_block, ospf_start);
+	next_block = MIN_PTR(next_block, bfd_start);
+	next_block = MIN_PTR(next_block, acl_start);
+
+	if (next_block) {
+		fwrite(buf, 1, next_block - buf, out);
+		p = next_block;
+	} else {
+		/* No blocks found, preserve entire file and append blocks at end */
+		fwrite(buf, 1, fsize, out);
+		frr_write_bgp_block(out, lan_ip);
+		frr_write_ospf_block(out, lan_ip, wan_if);
+		frr_write_bfd_block(out);
+		frr_write_acl_block(out);
+		append_custom_config("frr.conf", out);
+		goto finish;
+	}
+
+	/* Process BGP block */
+	if (bgp_start) {
+		char *bgp_auto_end = strstr(bgp_start, FRR_BGP_AUTO_END);
+		char *bgp_end = strstr(bgp_start, FRR_BGP_BLOCK_END);
+		
+		if (bgp_auto_end && bgp_end && bgp_end > bgp_auto_end) {
+			/* Block exists with user section - write fresh auto section, preserve user section */
+			frr_write_bgp_block(out, lan_ip);
+			if (!force_regen) {
+				/* Preserve user additions: from AUTO_END marker to END marker */
+				char *user_start = bgp_auto_end + strlen(FRR_BGP_AUTO_END);
+				char *user_end = bgp_end;
+				fwrite(user_start, 1, user_end - user_start, out);
+			}
+			p = bgp_end + strlen(FRR_BGP_BLOCK_END);
+			while (*p == '\r' || *p == '\n') p++;
+		}
+	}
+
+	/* Find next block to process */
+	next_block = ospf_start;
+	next_block = MIN_PTR(next_block, bfd_start);
+	next_block = MIN_PTR(next_block, acl_start);
+	if (next_block && next_block > p) {
+		fwrite(p, 1, next_block - p, out);
+		p = next_block;
+	}
+
+	/* Process OSPF block */
+	if (ospf_start) {
+		char *ospf_auto_end = strstr(ospf_start, FRR_OSPF_AUTO_END);
+		char *ospf_end = strstr(ospf_start, FRR_OSPF_BLOCK_END);
+		
+		if (ospf_auto_end && ospf_end && ospf_end > ospf_auto_end) {
+			frr_write_ospf_block(out, lan_ip, wan_if);
+			if (!force_regen) {
+				char *user_start = ospf_auto_end + strlen(FRR_OSPF_AUTO_END);
+				char *user_end = ospf_end;
+				fwrite(user_start, 1, user_end - user_start, out);
+			}
+			p = ospf_end + strlen(FRR_OSPF_BLOCK_END);
+			while (*p == '\r' || *p == '\n') p++;
+		}
+	}
+
+	/* Find next block to process */
+	next_block = bfd_start;
+	next_block = MIN_PTR(next_block, acl_start);
+	if (next_block && next_block > p) {
+		fwrite(p, 1, next_block - p, out);
+		p = next_block;
+	}
+
+	/* Process BFD block */
+	if (bfd_start) {
+		char *bfd_auto_end = strstr(bfd_start, FRR_BFD_AUTO_END);
+		char *bfd_end = strstr(bfd_start, FRR_BFD_BLOCK_END);
+		
+		if (bfd_auto_end && bfd_end && bfd_end > bfd_auto_end) {
+			frr_write_bfd_block(out);
+			if (!force_regen) {
+				char *user_start = bfd_auto_end + strlen(FRR_BFD_AUTO_END);
+				char *user_end = bfd_end;
+				fwrite(user_start, 1, user_end - user_start, out);
+			}
+			p = bfd_end + strlen(FRR_BFD_BLOCK_END);
+			while (*p == '\r' || *p == '\n') p++;
+		}
+	}
+
+	/* Find ACL block */
+	if (acl_start && acl_start > p) {
+		fwrite(p, 1, acl_start - p, out);
+		p = acl_start;
+	}
+
+	/* Process ACL block */
+	if (acl_start) {
+		char *acl_auto_end = strstr(acl_start, FRR_ACL_AUTO_END);
+		char *acl_end = strstr(acl_start, FRR_ACL_BLOCK_END);
+		
+		if (acl_auto_end && acl_end && acl_end > acl_auto_end) {
+			frr_write_acl_block(out);
+			if (!force_regen) {
+				char *user_start = acl_auto_end + strlen(FRR_ACL_AUTO_END);
+				char *user_end = acl_end;
+				fwrite(user_start, 1, user_end - user_start, out);
+			}
+			p = acl_end + strlen(FRR_ACL_BLOCK_END);
+			while (*p == '\r' || *p == '\n') p++;
+		}
+	}
+
+	/* Copy any remaining content */
+	if (p < buf + fsize) {
+		fwrite(p, 1, (buf + fsize) - p, out);
+	}
+
+	/* Add any missing blocks */
+	if (!bgp_start)
+		frr_write_bgp_block(out, lan_ip);
+	if (!ospf_start)
+		frr_write_ospf_block(out, lan_ip, wan_if);
+	if (!bfd_start)
+		frr_write_bfd_block(out);
+	if (!acl_start)
+		frr_write_acl_block(out);
+
+	append_custom_config("frr.conf", out);
+
+finish:
+	fclose(out);
+	free(buf);
+	chmod(conf_path, 0644);
+}
+
+/* Write/merge configuration files on start and UI apply */
 static void frr_write_default_config(void)
 {
 	FILE *fp;
@@ -454,78 +923,11 @@ static void frr_write_default_config(void)
 	}
 	
 	/*
-	 * Preserve an existing integrated frr.conf in the configured directory unless
-	 * regeneration is explicitly requested. This is the authoritative config used
-	 * by vtysh for all daemons.
+	 * Always merge UI settings into frr.conf.  The merge function replaces
+	 * only the auto-generated portions (between START and AUTO_END markers)
+	 * and leaves user additions (after AUTO_END) untouched unless force_regen=1.
 	 */
-	if (frr_should_regenerate_file(conf_path, force_regen)) {
-		fp = fopen(conf_path, "w");
-		if (fp) {
-			char *lan_ip, *wan_if;
-			char *bgp_as, *bgp_neighbor, *bgp_neighbor_as, *bgp_neighbor_desc, *bgp_neighbor_src, *bgp_networks;
-			char *ospf_area, *ospf_networks;
-			char *bfd_peer, *bfd_tx, *bfd_rx;
-			
-			lan_ip = nvram_safe_get("lan_ipaddr");
-			wan_if = get_wan_ifname(wan_primary_ifunit());
-			
-			fprintf(fp, "!\n");
-			fprintf(fp, "! FRR configuration\n");
-			fprintf(fp, "! Generated by AsusWRT for compiled daemons:\n");
-			fprintf(fp, "! zebra, bgpd, ospfd, staticd, bfdd\n");
-			fprintf(fp, "!\n");
-			fprintf(fp, "frr version 7.5.1\n");
-			fprintf(fp, "frr defaults traditional\n");
-			fprintf(fp, "hostname %s\n", hostname);
-			fprintf(fp, "password %s\n", frr_passwd);
-			fprintf(fp, "enable password %s\n", frr_enpasswd);
-			fprintf(fp, "!\n");
-			fprintf(fp, "log syslog informational\n");
-			fprintf(fp, "!\n");
-			fprintf(fp, "service integrated-vtysh-config\n");
-			fprintf(fp, "!\n");
-			
-			/* === ZEBRA Configuration (always enabled) === */
-			fprintf(fp, "! Zebra routing manager configuration\n");
-			fprintf(fp, "! Manages kernel routing table and redistributes routes\n");
-			fprintf(fp, "!\n");
-			
-			/* === STATIC Routes Configuration (staticd - always enabled) === */
-			fprintf(fp, "! Static routes configuration\n");
-			fprintf(fp, "! Add custom static routes via JFFS configs\n");
-			fprintf(fp, "!\n");
-			
-			/* === BGP Configuration === */
-			if (nvram_match("frr_bgp_enable", "1")) {
-				bgp_as = nvram_safe_get("frr_bgp_as");
-				bgp_neighbor = nvram_safe_get("frr_bgp_neighbor");
-				bgp_neighbor_as = nvram_safe_get("frr_bgp_neighbor_as");
-				bgp_neighbor_desc = nvram_safe_get("frr_bgp_neighbor_desc");
-				bgp_neighbor_src = nvram_safe_get("frr_bgp_neighbor_src");
-				bgp_networks = nvram_safe_get("frr_bgp_networks");
-				
-				if (*bgp_as) {
-					char *neighbor_list = NULL;
-					char *neighbor_as_list = NULL;
-					char *neighbor_desc_list = NULL;
-					char *neighbor_src_list = NULL;
-					char *activate_list = NULL;
-					fprintf(fp, "! BGP (Border Gateway Protocol) Configuration\n");
-					fprintf(fp, "router bgp %s\n", bgp_as);
-					fprintf(fp, " bgp router-id %s\n", lan_ip);
-					fprintf(fp, " bgp log-neighbor-changes\n");
-					
-					/* BGP neighbor configuration */
-					if (*bgp_neighbor && *bgp_neighbor_as) {
-						char *n_cur;
-						char *a_cur;
-						char *d_cur;
-						char *s_cur;
-						char *token_ip;
-						char *token_as;
-						char *token_desc;
-						char *token_src;
-						fprintf(fp, " !\n");
+	frr_merge_ui_into_conf(conf_path, lan_ip, wan_if, frr_passwd, frr_enpasswd, hostname, force_regen);
 
 						neighbor_list = strdup(bgp_neighbor);
 						neighbor_as_list = strdup(bgp_neighbor_as);
@@ -862,9 +1264,22 @@ void restart_frr(void)
 	was_running = (pidof("watchfrr") > 0);
 	unlink(FRR_STDERR_LOG_FILE);
 
-	/* Ensure latest UI/NVRAM settings are materialized before restart. */
+	/*
+	 * Apply UI configuration updates only when explicitly requested:
+	 * - Only update config files if force_regen=1 (user clicked Apply on FRR page)
+	 * - Never update on daemon crashes (watchfrr restart) - use existing config
+	 * - Preserve existing config outside UI block if present
+	 *
+	 * This prevents unintended regeneration when watchfrr restarts a crashed daemon,
+	 * while ensuring UI changes (new BGP neighbors, etc.) are applied when users
+	 * explicitly click Apply on the FRR configuration page.
+	 */
 	frr_create_dirs();
-	frr_write_default_config();
+	
+	if (nvram_match("frr_force_regen", "1")) {
+		/* User explicitly requested config update via UI Apply */
+		frr_write_default_config();
+	}
 
 	/*
 	 * Use an explicit stop/start cycle for deterministic restart behavior.
