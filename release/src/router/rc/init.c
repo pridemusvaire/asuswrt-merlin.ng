@@ -19787,7 +19787,7 @@ static void sysinit(void)
 		_dprintf("Unable to secure action lock directory\n");
 	mkdir("/var/tmp/dhcp", 01777);
 	mkdir("/home/root", 0700);
-	chmod("/tmp", 0777);
+	chmod("/tmp", 01777);
 #ifdef RTCONFIG_USB
 	chmod(POOL_MOUNT_ROOT, 01777);
 #endif
@@ -19795,7 +19795,7 @@ static void sysinit(void)
 	f_write("/etc/fstab", NULL, 0, 0, 0644);			// !!TB - blank
 	f_write("/tmp/settings", NULL, 0, 0, 0644);
 
-	//umask(022);
+	umask(022);
 
 	if ((d = opendir("/rom/etc")) != NULL) {
 		while ((de = readdir(d)) != NULL) {
