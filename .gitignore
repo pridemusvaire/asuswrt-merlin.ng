@@ -1,0 +1,12 @@
+# AI-generated documentation (not part of upstream)
+CLAUDE.md
+AGENTS.md
+CODEBASE-SUMMARY.md
+MAINTENANCE-WORKFLOW.md
+# Generated release artifacts
+tools/release/*.txt
+tools/build/
+docs/IPSEC-RUNTIME.md
+tools/tests/
+# Local prompt customizations
+.github/prompts/
