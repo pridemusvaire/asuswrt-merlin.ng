@@ -4514,16 +4514,72 @@ inadyn-clean:
 	[ ! -f inadyn/Makefile ] || $(MAKE) -C inadyn distclean
 	@rm -f inadyn/Makefile
 
-quagga/stamp-h1:
-	@cd quagga && \
-	CC=$(CC) AR=$(AR) RANLIB=$(RANLIB) LD=$(LD) \
-	CFLAGS="$(CFLAGS) -Os -Wall -ffunction-sections -fdata-sections -fPIC" \
-	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections" \
-	$(CONFIGURE) --prefix=/usr --sysconfdir=/etc --enable-shared --disable-static \
-	--disable-ripngd --disable-ospfd --disable-doc --disable-ospfclient \
-	--disable-ospf6d --disable-bgpd --disable-bgp-announce --disable-babeld \
-	--disable-silent-rules \
-	--disable-isisd
+frr-src-local:
+	@[ -d $(FRR_SRC_DIR) ] || (echo "Missing local FRR source tree: $(FRR_SRC_DIR)" ; false)
+
+frr/stamp-h1: ncurses-6.0 json-c readline-8.1 $(FRR_LIBYANG_DEP) libcap libcap-ng $(FRR_EXTRA_DEPS) $(FRR_SRC_DEP)
+	@echo "Setting up host library compatibility for FRR build (non-root)..."
+	@mkdir -p $(FRR_HOSTLIB_COMPAT_DIR)
+	@[ -e /usr/lib/x86_64-linux-gnu/libmpfr.so.6 ] && ln -sf /usr/lib/x86_64-linux-gnu/libmpfr.so.6 $(FRR_HOSTLIB_COMPAT_DIR)/libmpfr.so.4 || true
+	@[ -e /usr/lib/x86_64-linux-gnu/libmpc.so.3 ] && ln -sf /usr/lib/x86_64-linux-gnu/libmpc.so.3 $(FRR_HOSTLIB_COMPAT_DIR)/libmpc.so.2 || true
+	@[ -e /usr/lib/x86_64-linux-gnu/libelf.so.1 ] && ln -sf /usr/lib/x86_64-linux-gnu/libelf.so.1 $(FRR_HOSTLIB_COMPAT_DIR)/libelf.so || true
+	@rm -rf $(FRR_ACTIVE_SRC)/build && mkdir -p $(FRR_ACTIVE_SRC)/build
+	cd $(FRR_ACTIVE_SRC) && autoreconf -i -f && cd $(FRR_ACTIVE_SRC)/build && \
+	( unset AR LD NM RANLIB OBJDUMP; \
+	LD_LIBRARY_PATH="$(FRR_HOSTLIB_PATH):$$LD_LIBRARY_PATH" \
+	CC=$(CROSS_COMPILE)gcc CXX=$(CROSS_COMPILE)g++ AR=$(CROSS_COMPILE)ar AS=$(CROSS_COMPILE)as LD=$(CROSS_COMPILE)ld NM=$(CROSS_COMPILE)nm RANLIB=$(CROSS_COMPILE)ranlib STRIP=$(CROSS_COMPILE)strip \
+	HOST_CC=/usr/bin/gcc HOST_CFLAGS="-O2 -DBUILDING_CLIPPY" HOST_LDFLAGS="-L$(FRR_HOSTLIB_COMPAT_DIR)" \
+	CFLAGS="--sysroot=$(TOOL_SYSROOT) -I$(FRR_ACTIVE_SRC)/lib -I$(STAGEDIR)/usr/include $(CFLAGS) -Os -Wall -ffunction-sections -fdata-sections -fPIC -std=gnu99" \
+	 PKG_CONFIG_PATH="$(STAGEDIR)/usr/lib/pkgconfig" \
+	CPPFLAGS="-DFRR_RUNTIME_NO_SECTION_SYMS -I$(STAGEDIR)/usr/include/readline -I$(STAGEDIR)/usr/include" \
+	LDFLAGS="--sysroot=$(TOOL_SYSROOT) -L$(TOP)/ncurses-6.0/lib -L$(STAGEDIR)/usr/lib -Wl,-rpath-link,$(STAGEDIR)/usr/lib -Wl,--allow-shlib-undefined -ffunction-sections -fdata-sections -Wl,--as-needed" \
+	LIBS="-lpthread" \
+	LIBYANG_CFLAGS="-I$(STAGEDIR)/usr/include" \
+	LIBYANG_LIBS="-L$(STAGEDIR)/usr/lib -lyang" \
+	LIBREADLINE_CFLAGS="-I$(STAGEDIR)/usr/include" \
+	LIBREADLINE_LIBS="-L$(STAGEDIR)/usr/lib -lreadline -lncurses" \
+	JSON_C_CFLAGS="-I$(STAGEDIR)/usr/include/json-c" \
+	JSON_C_LIBS="-L$(STAGEDIR)/usr/lib -ljson-c" \
+	ac_cv_path_PERL=/usr/bin/perl \
+	 $(FRR_EXTRA_ENV) \
+	../configure --build=x86_64-pc-linux-gnu --host=$(FRR_TARGET_TRIPLET) \
+		--prefix=/usr \
+		--sysconfdir=/etc \
+		--enable-shared \
+		--enable-static \
+		--localstatedir=/var/run/frr/daemons \
+		--enable-user=nobody \
+		--enable-group=nobody \
+		--disable-backtrace \
+		--disable-babeld \
+		--disable-eigrpd \
+		--disable-pbrd \
+		--disable-sharpd \
+		--disable-pathd \
+		--disable-vrrpd \
+		--disable-doc \
+		--disable-ripngd \
+		--disable-rtadv \
+		--disable-pimd \
+		--disable-ripd \
+		--disable-irdp \
+		--disable-fpm \
+		--disable-snmp \
+		--disable-bgp-vnc \
+		--disable-ospfclient \
+		--disable-ospfapi \
+		--disable-ospf6d \
+		$(FRR_RPKI_CONF) \
+		$(FRR_GRPC_CONF) \
+		--disable-config-rollbacks \
+		--disable-version-build-config \
+		--disable-ldpd \
+		--disable-nhrpd \
+		--enable-silent-rules \
+		--disable-isisd \
+		--enable-shell-access \
+		--disable-clippy-only )
+	@mkdir -p $(dir $@)
 	@touch $@
 
 quagga: quagga/stamp-h1

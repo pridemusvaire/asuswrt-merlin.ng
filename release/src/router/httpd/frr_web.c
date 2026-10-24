@@ -23,12 +23,29 @@
 #include "httpd.h"
 #include "frr_web.h"
 
-#define FRR_RUNNING_CONFIG_CMD "show running-config"
-#define FRR_SHOW_IP_ROUTE_CMD "show ip route"
-#define FRR_SHOW_IPV6_ROUTE_CMD "show ipv6 route"
-#define FRR_VTYSH_TIMEOUT_SEC 2
-#define FRR_MAX_CAPTURE_SIZE 65536
-#define FRR_VTYSH_RETRY_DELAY_SEC 10
+#define FRR_RUNNING_CONFIG_CMD  "show running-config"
+#define FRR_BGP_SUMMARY_CMD     "show bgp summary json"
+#define FRR_BFD_PEERS_CMD       "show bfd peers json"
+#define FRR_SHOW_IP_ROUTE_CMD   "show ip route json"
+#define FRR_SHOW_IPV6_ROUTE_CMD "show ipv6 route json"
+#define FRR_SHOW_IP_ROUTE_IPSEC_CMD   "show ip route table 220 json"
+#define FRR_SHOW_IPV6_ROUTE_IPSEC_CMD "show ipv6 route table 220 json"
+#define FRR_MAX_CAPTURE_SIZE 524288
+#define FRR_DAEMON_RETRY_DELAY_SEC 5
+#define FRR_DAEMON_TIMEOUT_SEC 2
+
+enum frr_vty_daemon {
+	FRR_VTY_ZEBRA,
+	FRR_VTY_BGPD,
+	FRR_VTY_BFDD,
+	FRR_VTY_COUNT
+};
+
+static const char *const frr_vty_sockets[FRR_VTY_COUNT] = {
+	"/var/run/frr/daemons/zebra.vty",
+	"/var/run/frr/daemons/bgpd.vty",
+	"/var/run/frr/daemons/bfdd.vty"
+};
 
 struct frr_bgp_cache {
 	char neighbors[512];
@@ -918,7 +935,10 @@ int frr_daemon_running(const char *daemon_name)
 	struct stat st;
 
 	/* Construct PID file path */
-	snprintf(pid_file, sizeof(pid_file), "/var/run/frr/%s.pid", daemon_name);
+	if (strcmp(daemon_name, "watchfrr") == 0)
+		strlcpy(pid_file, "/var/run/frr/watchfrr.pid", sizeof(pid_file));
+	else
+		snprintf(pid_file, sizeof(pid_file), "/var/run/frr/daemons/%s.pid", daemon_name);
 
 	/* Check if PID file exists */
 	fp = fopen(pid_file, "r");
@@ -947,7 +967,10 @@ unsigned long frr_daemon_uptime(const char *daemon_name)
 	struct stat st;
 	time_t now;
 
-	snprintf(pid_file, sizeof(pid_file), "/var/run/frr/%s.pid", daemon_name);
+	if (strcmp(daemon_name, "watchfrr") == 0)
+		strlcpy(pid_file, "/var/run/frr/watchfrr.pid", sizeof(pid_file));
+	else
+		snprintf(pid_file, sizeof(pid_file), "/var/run/frr/daemons/%s.pid", daemon_name);
 
 	if (stat(pid_file, &st) != 0)
 		return 0;
