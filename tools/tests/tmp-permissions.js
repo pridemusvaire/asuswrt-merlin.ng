@@ -7,11 +7,92 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const init = read('release/src/router/rc/init.c');
+const common = read('release/src/router/rc/common.c');
+const services = read('release/src/router/rc/services.c');
+const checkWatchdog = read('release/src/router/rc/check_watchdog.c');
+const watchdog = read('release/src/router/rc/watchdog.c');
 const wan = read('release/src/router/rc/wan.c');
 const dhcp = read('release/src/router/rc/udhcpc.c');
 const install = read('release/src/router/rc/Makefile');
 const applets = read('release/src/router/rc/rc.c');
 const ppp = read('release/src/router/pppd/pppd/pathnames.h');
+const cru = read('release/src/router/others/cru');
+
+assert.match(common, /open\("\/tmp\/ppp", O_RDONLY \| O_DIRECTORY \| O_NOFOLLOW\)/);
+assert.match(common, /openat\(dirfd, "reboot",\s*O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW \| O_NONBLOCK, 0600\)/);
+assert.match(common, /openat\(dirfd, "reboot", O_RDONLY \| O_NOFOLLOW \| O_NONBLOCK\)/);
+assert.match(common, /S_ISREG\(st\.st_mode\).*st\.st_uid != 0/);
+assert.match(common, /st\.st_nlink != 1[\s\S]*st\.st_mode & 0077/);
+assert.equal((init.match(/rc_reboot_flag_set\(\)/g) || []).length, 1);
+assert.equal((services.match(/rc_reboot_flag_set\(\)/g) || []).length, 2);
+assert.equal((checkWatchdog.match(/rc_reboot_flag_is_set\(\)/g) || []).length, 1);
+assert.equal((watchdog.match(/rc_reboot_flag_is_set\(\)/g) || []).length, 2);
+for (const source of [init, services, checkWatchdog, watchdog])
+    assert.doesNotMatch(source, /\/tmp\/reboot/);
+
+const cronTemporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cron-permissions-'));
+try {
+    fs.chmodSync(cronTemporary, 0o755);
+    const directory = path.join(cronTemporary, 'crontabs');
+    fs.mkdirSync(directory, { mode: 0o755 });
+    const crontab = path.join(directory, 'admin');
+    const observedMode = path.join(cronTemporary, 'mode');
+    const script = cru.replace('D="/var/spool/cron/crontabs"', `D="${directory}"`)
+        .replace('L="/var/lock/cron.lock"', `L="${cronTemporary}/cron.lock"`);
+    const runCru = (...args) => {
+        const result = spawnSync('/bin/bash', ['-c', `
+            umask 000
+            nvram() { printf '%s\\n' admin; }
+            mv() {
+                stat -c %a "$1" >"${observedMode}"
+                command mv "$@"
+            }
+            ${script}
+        `, 'cru', ...args], { encoding: 'utf8' });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+    };
+    const checkModes = () => {
+        assert.equal(fs.readFileSync(observedMode, 'utf8').trim(), '600', 'temporary crontab');
+        assert.equal(fs.statSync(crontab).mode & 0o777, 0o600, 'installed crontab');
+        assert.equal(fs.existsSync(`${crontab}.new`), false);
+    };
+    runCru('d', 'dnsmasq_blocklist');
+    checkModes();
+    assert.equal(fs.readFileSync(crontab, 'utf8'), '');
+    assert.equal(fs.statSync(path.join(directory, 'cron.update')).mode & 0o777, 0o600);
+    runCru('a', 'first', '* * * * * echo first');
+    checkModes();
+    runCru('a', 'second', '0 * * * * echo second');
+    checkModes();
+    runCru('a', 'first', '* * * * * echo replaced');
+    checkModes();
+    assert.equal(fs.readFileSync(crontab, 'utf8'),
+        '0 * * * * echo second #second#\n* * * * * echo replaced #first#\n');
+    fs.chmodSync(crontab, 0o666);
+    fs.writeFileSync(`${crontab}.new`, 'stale data');
+    fs.chmodSync(`${crontab}.new`, 0o666);
+    const staleDescriptor = fs.openSync(`${crontab}.new`, 'a');
+    try {
+        runCru('d', 'first');
+        fs.writeSync(staleDescriptor, '* * * * * echo stale writer\n');
+    } finally {
+        fs.closeSync(staleDescriptor);
+    }
+    checkModes();
+    assert.equal(fs.readFileSync(crontab, 'utf8'), '0 * * * * echo second #second#\n');
+    if (process.getuid() === 0) {
+        const result = spawnSync(process.execPath, ['-e', `
+            const fs = require('node:fs'), assert = require('node:assert/strict');
+            assert.throws(() => fs.openSync(${JSON.stringify(crontab)}, 'a'), { code: 'EACCES' });
+        `], { uid: 65534, gid: 65534, encoding: 'utf8' });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+    }
+    console.log('PASS: actual cru add/delete under umask 000 creates private temporary and installed crontabs');
+} finally {
+    fs.rmSync(cronTemporary, { recursive: true, force: true });
+}
 
 assert.match(init, /chmod\("\/tmp", 01777\)/);
 assert.doesNotMatch(init, /chmod\("\/tmp", 0777\)/);
@@ -23,7 +104,9 @@ const bootDirectories = init.slice(init.indexOf('static const char *mkd[]'), ini
 for (const directory of ['/tmp/etc', '/tmp/var', '/tmp/ppp', '/tmp/ppp/peers'])
     assert.ok(bootDirectories.includes(`"${directory}"`), directory);
 assert.match(bootDirectories, /mkdir\(mkd\[i\], 0755\)/);
+assert.match(init, /^\s*umask\(022\);/m);
 assert.ok(init.indexOf('umask(022);') > init.indexOf('chmod("/tmp", 01777)'));
+assert.match(init, /var_nvram_init\(\);\s*chmod\("\/tmp\/var\/nvram", 0700\);/);
 for (const directory of ['/tmp/ppp', '/tmp/ppp/peers']) {
     assert.ok(wan.includes(`mkdir("${directory}", 0755)`));
     assert.ok(!wan.includes(`rmdir("${directory}")`));
@@ -87,6 +170,18 @@ if (process.getuid() !== 0) {
         fs.chmodSync(shared, 0o777);
         asNobody(`require('node:fs').unlinkSync(${JSON.stringify(hook)});`);
         assert.throws(() => fs.lstatSync(hook), { code: 'ENOENT' });
+        const nvram = path.join(shared, 'var/nvram');
+        fs.mkdirSync(nvram);
+        fs.writeFileSync(path.join(nvram, 'rc_service'), 'restart_upgrade', { mode: 0o666 });
+        fs.chmodSync(nvram, 0o700);
+        asNobody(`
+            const fs = require('node:fs'), assert = require('node:assert/strict');
+            const directory = ${JSON.stringify(nvram)};
+            const service = directory + '/rc_service';
+            assert.throws(() => fs.openSync(service, 'w'), { code: 'EACCES' });
+            assert.throws(() => fs.writeFileSync(directory + '/forged', 'value'), { code: 'EACCES' });
+            assert.throws(() => fs.unlinkSync(service), { code: 'EACCES' });
+        `);
         console.log('PASS: real root/nobody denial tests, shared-file access and vulnerable-mode negative control');
     } finally {
         fs.rmSync(temporary, { recursive: true, force: true });
