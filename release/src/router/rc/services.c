@@ -534,6 +534,95 @@ int mkdir_if_none(const char *path)
 }
 #endif	/* RTCONFIG_USB */
 
+int secure_root_config_dir(const char *path)
+{
+	struct stat st;
+	int fd, ret = -1;
+
+	if (geteuid() != 0) {
+		errno = EPERM;
+		return -1;
+	}
+	if (mkdir(path, 0755) != 0 && errno != EEXIST)
+		return -1;
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && fchown(fd, 0, 0) == 0 &&
+	    fchmod(fd, 0755) == 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    st.st_uid == 0 && !(st.st_mode & 0022))
+		ret = 0;
+	else
+		errno = EPERM;
+	close(fd);
+	return ret;
+}
+
+FILE *open_root_config_file(const char *directory, const char *name, mode_t mode)
+{
+	struct stat st;
+	int dirfd = -1, fd = -1;
+	FILE *fp = NULL;
+
+	if (!name || !*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
+		errno = EINVAL;
+		return NULL;
+	}
+	if (secure_root_config_dir(directory) != 0)
+		return NULL;
+	dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0022))
+		goto done;
+	if (unlinkat(dirfd, name, 0) != 0 && errno != ENOENT)
+		goto done;
+	fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode);
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || fchown(fd, 0, 0) != 0 ||
+	    fchmod(fd, mode) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1)
+		goto done;
+	fp = fdopen(fd, "w");
+	if (fp)
+		fd = -1;
+
+done:
+	if (fd >= 0) {
+		close(fd);
+		unlinkat(dirfd, name, 0);
+	}
+	if (dirfd >= 0)
+		close(dirfd);
+	return fp;
+}
+
+static int set_root_config_file_mode(const char *directory, const char *name, mode_t mode)
+{
+	struct stat st;
+	int dirfd = -1, fd = -1, ret = -1;
+
+	if (secure_root_config_dir(directory) != 0)
+		return -1;
+	dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0022))
+		goto done;
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || fchmod(fd, mode) != 0 ||
+	    fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (st.st_mode & 0022))
+		goto done;
+	ret = 0;
+
+done:
+	if (fd >= 0)
+		close(fd);
+	if (dirfd >= 0)
+		close(dirfd);
+	return ret;
+}
+
 #ifdef RTCONFIG_QTN
 #include "web-qtn.h"
 #endif
@@ -1347,8 +1436,14 @@ void create_passwd(void)
 #endif
 
 #if defined(RTCONFIG_OPENVPN)
-	mkdir_if_none("/etc/pam.d");
-	f_write_string("/etc/pam.d/openvpn", "auth required pam_unix.so\n", 0, 0644);
+	if (secure_root_config_dir("/etc/pam.d") == 0 &&
+	    (unlink("/etc/pam.d/openvpn") == 0 || errno == ENOENT)) {
+		if (f_write_excl("/etc/pam.d/openvpn", "auth required pam_unix.so\n",
+				sizeof("auth required pam_unix.so\n") - 1, 0, 0644) !=
+		    sizeof("auth required pam_unix.so\n") - 1)
+			_dprintf("setup_passwd: unable to write /etc/pam.d/openvpn\n");
+	} else
+		_dprintf("setup_passwd: unable to secure /etc/pam.d\n");
 	create_ovpn_passwd();
 #endif
 
@@ -3141,6 +3236,131 @@ void stop_stubby(void)
 	if (pids("stubby")) {
 		kill_pidfile_tk("/var/run/stubby.pid");
 		unlink("/var/run/stubby.pid");
+	}
+
+	TRACE_PT("end\n");
+}
+#endif
+
+#ifdef RTCONFIG_DNSCRYPT
+#define DNSCRYPT_CONFIG	"/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
+#define DNSCRYPT_CACHE_DIR	"/var/lib/misc/dnscrypt-proxy"
+#define DNSCRYPT_PIDFILE	"/var/run/dnscrypt-proxy.pid"
+
+void start_dnscrypt_proxy(void)
+{
+	char *argv[] = { "/usr/sbin/dnscrypt-proxy", "-config", DNSCRYPT_CONFIG, NULL };
+	FILE *fp;
+	char *nv, *nvp, *name;
+	int pid;
+
+	TRACE_PT("begin\n");
+
+	if (!nvram_get_int("dnscrypt_enable") || !is_routing_enabled())
+		return;
+	if (!nvram_get_int("ntp_ready"))
+		return;
+
+	if (getpid() != 1) {
+		notify_rc("start_dnscrypt");
+		return;
+	}
+
+	if (!pids("haveged"))
+		start_haveged();
+
+	stop_dnscrypt_proxy();
+
+	if (secure_root_config_dir("/etc/dnscrypt-proxy") != 0 ||
+	    secure_root_config_dir(DNSCRYPT_CACHE_DIR) != 0)
+		return;
+
+	if ((fp = open_root_config_file("/etc/dnscrypt-proxy", "dnscrypt-proxy.toml", 0644)) == NULL)
+		return;
+
+	fprintf(fp,
+		"listen_addresses = ['127.0.1.1:53']\n"
+		"max_clients = 100\n"
+		"ipv4_servers = true\n"
+		"ipv6_servers = %s\n"
+		"dnscrypt_servers = true\n"
+		"doh_servers = false\n"
+		"odoh_servers = false\n"
+		"require_dnssec = %s\n"
+		"require_nolog = %s\n"
+		"require_nofilter = true\n"
+		"force_tcp = false\n"
+		"timeout = 5000\n"
+		"cache = true\n"
+		"cache_size = 4096\n"
+		"cert_refresh_delay = 240\n"
+		"cert_ignore_timestamp = true\n"
+		"netprobe_timeout = 60\n"
+		"bootstrap_resolvers = ['1.1.1.1:53', '9.9.9.9:53']\n"
+		"ignore_system_dns = true\n",
+		nvram_get_int("dnscrypt_ipv6") ? "true" : "false",
+		nvram_get_int("dnscrypt_require_dnssec") ? "true" : "false",
+		nvram_get_int("dnscrypt_require_nolog") ? "true" : "false");
+
+	nv = nvram_safe_get("dnscrypt_server_names");
+	if (*nv) {
+		fprintf(fp, "server_names = [");
+		nvp = nv = strdup(nv);
+		while (nvp && (name = strsep(&nvp, ",")) != NULL) {
+			if (*name)
+				fprintf(fp, "%s'%s'", (name != nv) ? ", " : "", name);
+		}
+		free(nv);
+		fprintf(fp, "]\n");
+	}
+
+	/* Official dnscrypt-proxy resolvers/relays list, same source used upstream */
+	fprintf(fp,
+		"[sources.public-resolvers]\n"
+		"urls = ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md', "
+		"'https://download.dnscrypt.info/resolvers-list/v3/public-resolvers.md']\n"
+		"cache_file = '" DNSCRYPT_CACHE_DIR "/public-resolvers.md'\n"
+		"minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'\n"
+		"refresh_delay = 73\n"
+		"prefix = ''\n");
+
+	append_custom_config("dnscrypt-proxy.toml", fp);
+	fclose(fp);
+	use_custom_config("dnscrypt-proxy.toml", DNSCRYPT_CONFIG);
+	run_postconf("dnscrypt-proxy", DNSCRYPT_CONFIG);
+	if (set_root_config_file_mode("/etc/dnscrypt-proxy", "dnscrypt-proxy.toml", 0644) != 0)
+		return;
+
+	/* Go's time package ignores the system localtime file; give it TZ explicitly */
+#ifndef RTCONFIG_AVOID_TZ_ENV
+	time_zone_x_mapping();
+	setenv("TZ", ":/etc/localtime", 1);
+#endif
+
+	pid = 0;
+	_eval(argv, NULL, 0, &pid);
+	if (pid > 0) {
+		if ((fp = fopen(DNSCRYPT_PIDFILE, "w")) != NULL) {
+			fprintf(fp, "%d\n", pid);
+			fclose(fp);
+		}
+	}
+
+	TRACE_PT("end\n");
+}
+
+void stop_dnscrypt_proxy(void)
+{
+	TRACE_PT("begin\n");
+
+	if (getpid() != 1) {
+		notify_rc("stop_dnscrypt");
+		return;
+	}
+
+	if (pids("dnscrypt-proxy")) {
+		kill_pidfile_tk(DNSCRYPT_PIDFILE);
+		unlink(DNSCRYPT_PIDFILE);
 	}
 
 	TRACE_PT("end\n");
@@ -8011,7 +8231,7 @@ int generate_mdns_config(void)
 	sprintf(avahi_config, "%s/%s", AVAHI_CONFIG_PATH, AVAHI_CONFIG_FN);
 
 	/* Generate avahi configuration file */
-	if (!(fp = fopen(avahi_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_CONFIG_PATH, AVAHI_CONFIG_FN, 0644))) {
 		perror(avahi_config);
 		return -1;
 	}
@@ -8098,7 +8318,7 @@ int generate_afpd_service_config(void)
 	sprintf(afpd_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_AFPD_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(afpd_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_AFPD_SERVICE_FN, 0644))) {
 		perror(afpd_service_config);
 		return -1;
 	}
@@ -8133,7 +8353,7 @@ int generate_adisk_service_config(void)
 	sprintf(adisk_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ADISK_SERVICE_FN);
 
 	/* Generate adisk service configuration file */
-	if (!(fp = fopen(adisk_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ADISK_SERVICE_FN, 0644))) {
 		perror(adisk_service_config);
 		return -1;
 	}
@@ -8165,7 +8385,7 @@ int generate_itune_service_config(void)
 	sprintf(itune_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ITUNE_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(itune_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ITUNE_SERVICE_FN, 0644))) {
 		perror(itune_service_config);
 		return -1;
 	}
@@ -8201,7 +8421,7 @@ int generate_alexa_config(void)
 	sprintf(alexa_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(alexa_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN, 0644))) {
 		perror(alexa_service_config);
 		return -1;
 	}
@@ -8248,8 +8468,9 @@ int start_mdns(void)
 #if defined(RTCONFIG_ALEXA)
 	sprintf(alexa_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN);
 #endif
-	mkdir_if_none(AVAHI_CONFIG_PATH);
-	mkdir_if_none(AVAHI_SERVICES_PATH);
+	if (secure_root_config_dir(AVAHI_CONFIG_PATH) != 0 ||
+	    secure_root_config_dir(AVAHI_SERVICES_PATH) != 0)
+		return -1;
 
 	generate_mdns_config();
 #if defined(RTCONFIG_ALEXA)
