@@ -6,7 +6,8 @@ MAINTENANCE-WORKFLOW.md
 # Generated release artifacts
 tools/release/*.txt
 tools/build/
-docs/IPSEC-RUNTIME.md
-tools/tests/
+docs/
+tools/tests/*
+!tools/tests/guest-nat-reflection.js
 # Local prompt customizations
 .github/prompts/
