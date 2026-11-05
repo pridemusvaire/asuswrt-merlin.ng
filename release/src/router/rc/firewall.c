@@ -3496,89 +3496,6 @@ static void write_guest_ipv4_input_rules(FILE *fp, const char *lan_ip)
 		BIT_GUEST_IPV4, BIT_GUEST_IPV4);
 }
 
-static void write_guest_hairpin_drop_rule(FILE *fp, const char *lan_if, const char *guest_mark)
-{
-	fprintf(fp, "-A FORWARD -i %s -o %s -m mark --mark %s/%s -j DROP\n",
-		lan_if, lan_if, guest_mark, guest_mark);
-}
-
-static int xt_match_available(const char *match)
-{
-	char path[PATH_MAX];
-	int path_len, available;
-
-	path_len = snprintf(path, sizeof(path), "/sys/module/%s/initstate", match);
-	available = path_len >= 0 && (size_t)path_len < sizeof(path) && f_exists(path);
-	if (!available && !strcmp(match, "xt_hashlimit"))
-		logmessage("firewall", "xt_hashlimit unavailable; using reduced rate limits");
-	return available;
-}
-
-#ifdef RTCONFIG_SSH
-static void write_ssh_wan_limits(FILE *fp, const char *lan_if, int ipv6)
-{
-	int port = nvram_get_int("sshd_port") ? : 22;
-	int mask = ipv6 ? 64 : 32;
-
-	if (!fp || nvram_get_int("sshd_enable") != 1)
-		return;
-
-	fprintf(fp, ":SSH_REMOTE_LIMIT - [0:0]\n");
-	fprintf(fp, "-A INPUT -p tcp --dport %d -m state --state NEW -j SSH_REMOTE_LIMIT\n", port);
-	if (lan_if && *lan_if)
-		fprintf(fp, "-A SSH_REMOTE_LIMIT -i %s -j RETURN\n", lan_if);
-	fprintf(fp, "-A SSH_REMOTE_LIMIT -i lo -j RETURN\n");
-	fprintf(fp, "-A SSH_REMOTE_LIMIT -m connlimit --connlimit-above 3 --connlimit-mask %d -j DROP\n", mask);
-	if (xt_match_available("xt_hashlimit")) {
-		fprintf(fp, "-A SSH_REMOTE_LIMIT -m hashlimit --hashlimit-above 6/min --hashlimit-burst 5 "
-			"--hashlimit-mode srcip --hashlimit-srcmask %d --hashlimit-name ssh_wan%d -j DROP\n",
-			mask, ipv6 ? 6 : 4);
-	} else {
-		/* Keep the built-in per-address limiter if the module is unavailable. */
-		fprintf(fp, "-A SSH_REMOTE_LIMIT -m recent --name ssh_wan%d --update --seconds 60 --hitcount 7 -j DROP\n", ipv6 ? 6 : 4);
-		fprintf(fp, "-A SSH_REMOTE_LIMIT -m recent --name ssh_wan%d --set\n", ipv6 ? 6 : 4);
-	}
-}
-#endif
-
-#ifdef RTCONFIG_IPV6
-static void write_ipv6_wan_hairpin_drop_rules(FILE *fp, int wan_max_unit, const char *logdrop)
-{
-	int unit;
-	char *wan6_ifname;
-
-	for (unit = WAN_UNIT_FIRST; unit < wan_max_unit; ++unit) {
-		if (get_ipv6_service_by_unit(unit) == IPV6_DISABLED)
-			continue;
-		wan6_ifname = get_wan6_ifname(unit);
-		if (wan6_ifname && *wan6_ifname)
-			fprintf(fp, "-A FORWARD -i %s -o %s -j %s\n", wan6_ifname, wan6_ifname, logdrop);
-	}
-}
-
-static void write_ipv6_forward_icmp_rules(FILE *fp, const char *lan_if,
-						  const char *logaccept, const char *logdrop)
-{
-	static const char *vpn_ifaces[] = { "tun+", "tap+", "ipsec+", "wg+" };
-	const char *lan_echo_limit = "-m limit --limit 20/s --limit-burst 40 "
-		"-m hashlimit --hashlimit-upto 1/sec --hashlimit-burst 2 "
-		"--hashlimit-mode dstip --hashlimit-name ipv6_wan_echo";
-	const char *echo_limit = nvram_get_int("fw_dos_x") ? "-m limit --limit 1/s" : "";
-	int i;
-
-	fprintf(fp, "-A FORWARD -p ipv6-icmp -j ICMP_V6_FORWARD\n");
-	fprintf(fp, "-A ICMP_V6_FORWARD -p ipv6-icmp --icmpv6-type 128 -o %s %s -j %s\n",
-		lan_if, lan_echo_limit, logaccept);
-	for (i = 0; i < sizeof(vpn_ifaces) / sizeof(vpn_ifaces[0]); ++i)
-		fprintf(fp, "-A ICMP_V6_FORWARD -p ipv6-icmp --icmpv6-type 128 -o %s %s -j %s\n",
-			vpn_ifaces[i], echo_limit, logaccept);
-	for (i = 0; i < sizeof(allowed_icmpv6) / sizeof(allowed_icmpv6[0]); ++i)
-		fprintf(fp, "-A ICMP_V6_FORWARD -p ipv6-icmp --icmpv6-type %i -j %s\n",
-			allowed_icmpv6[i], logaccept);
-	fprintf(fp, "-A ICMP_V6_FORWARD -j %s\n", logdrop);
-}
-#endif
-
 void
 filter_setting(int wan_unit, char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 {
@@ -3694,6 +3611,7 @@ filter_setting(int wan_unit, char *lan_if, char *lan_ip, char *logaccept, char *
 	write_guest_hairpin_drop_rule(fp, lan_if, BIT_GUEST_IPV4);
 
 	fprintf(fp, "-A INPUT ! -i lo -p udp -m multiport --dports 37000,38000,39000,42000,43000,51000,59000 -j DROP\n");
+	write_guest_ipv4_input_rules(fp, lan_ip);
 
 #ifdef RTCONFIG_DSL_TCLINUX
 	fprintf(fp, "-A FORWARD -d 169.254.0.1/32 -j DROP\n");
@@ -5185,6 +5103,7 @@ filter_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 	    ":logdrop - [0:0]\n");
 	write_guest_hairpin_drop_rule(fp, lan_if, BIT_GUEST_IPV4);
 
+	write_guest_ipv4_input_rules(fp, lan_ip);
 	fprintf(fp, "-A INPUT ! -i lo -p udp -m multiport --dports 37000,38000,39000,42000,43000,51000,59000 -j DROP\n");
 
 #ifdef RTCONFIG_DSL_TCLINUX
