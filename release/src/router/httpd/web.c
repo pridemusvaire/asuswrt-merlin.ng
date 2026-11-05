@@ -15048,17 +15048,59 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 			filelen--;
 		}
 	}
+	if (fflush(fifo) != 0)
+		goto err;
+	if (fifo == upgrade_spool.file) {
+		if (fstat(fileno(fifo), &upload_stat) != 0 || upload_stat.st_size != upload_len) {
+			upgrade_err = 1;
+			goto err;
+		}
+#ifdef RTCONFIG_DSL_TCLINUX
+		{
+			size_t boundary_len, trailer_len;
+			long image_len;
+
+			if (!boundary || !*boundary)
+				goto err;
+			boundary_len = strlen(boundary);
+			if (boundary_len > sizeof(buf) - 8)
+				goto err;
+			trailer_len = boundary_len + 8;
+			if (upload_len <= (long)trailer_len)
+				goto err;
+			image_len = upload_len - trailer_len;
+			if (fseek(fifo, image_len, SEEK_SET) != 0 ||
+			    fread(buf, 1, trailer_len, fifo) != trailer_len ||
+			    memcmp(buf, "\r\n--", 4) != 0 ||
+			    memcmp(buf + 4, boundary, boundary_len) != 0 ||
+			    memcmp(buf + 4 + boundary_len, "--\r\n", 4) != 0 ||
+			    ftruncate(fileno(fifo), image_len) != 0)
+				goto err;
+			upload_len = image_len;
+		}
+#endif
+		upgrade_spool.complete = 1;
+		if (!httpd_upgrade_spool_valid(&upgrade_spool))
+			goto err;
+	}
 	fclose(fifo);
 	fifo = NULL;
 
 #ifdef RTCONFIG_DSL_REMOTE
 	int ret_val_sep;
-	ret_val_sep = separate_tc_fw_from_trx(upload_fifo);
-	// should router update tc fw?
-	if (ret_val_sep)
+#ifdef RTCONFIG_RALINK
+	ret_val_sep = separate_tc_fw_from_trx(upload_fifo, upload_len);
+	if (ret_val_sep && check_tc_firmware_crc())
+		goto err;
+#else
+	ret_val_sep = stage_tc_firmware_from_trx(upload_fifo, upload_len,
+						 HTTPD_UPGRADE_DIRECTORY, 1);
+	if (ret_val_sep < 0 ||
+	    (ret_val_sep > 0 && check_tc_firmware_stage(HTTPD_UPGRADE_DIRECTORY, 1) != 0))
+		goto err;
+#endif
+	if (ret_val_sep > 0)
 	{
-		if(check_tc_firmware_crc()) /* return 0 when pass */
-			goto err;
 #ifndef RTCONFIG_RALINK
 		nvram_set_int("reboot_time", nvram_get_int("reboot_time")+100);
 #endif
@@ -15383,6 +15425,115 @@ httpd_spool_valid(struct httpd_restore_spool *spool)
 		st.st_uid == 0 && st.st_nlink == 1 && (st.st_mode & 077) == 0 &&
 		st.st_dev == spool->identity.st_dev && st.st_ino == spool->identity.st_ino &&
 		st.st_dev == opened.st_dev && st.st_ino == opened.st_ino;
+}
+
+static FILE *
+httpd_upgrade_spool_create(struct httpd_restore_spool *spool)
+{
+	int fd;
+	struct stat st;
+
+	if (spool->directory[0])
+		return NULL;
+	if (mkdir(HTTPD_UPGRADE_DIRECTORY, 0700) != 0)
+		return NULL;
+	strlcpy(spool->directory, HTTPD_UPGRADE_DIRECTORY, sizeof(spool->directory));
+	if (chmod(spool->directory, 0700) != 0)
+		goto fail;
+	if (lstat(spool->directory, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0777) != 0700)
+		goto fail;
+	strlcpy(spool->path, HTTPD_UPGRADE_IMAGE, sizeof(spool->path));
+	fd = open(spool->path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		goto fail;
+	if (fstat(fd, &spool->identity) != 0 || !S_ISREG(spool->identity.st_mode) ||
+	    spool->identity.st_uid != 0 || spool->identity.st_nlink != 1 ||
+	    fchmod(fd, 0600) != 0) {
+		close(fd);
+		goto fail;
+	}
+	spool->file = fdopen(fd, "w+");
+	if (!spool->file) {
+		close(fd);
+		goto fail;
+	}
+	return spool->file;
+fail:
+	httpd_upgrade_spool_clear(spool);
+	return NULL;
+}
+
+static int
+httpd_upgrade_spool_valid(struct httpd_restore_spool *spool)
+{
+	struct stat directory, image, opened;
+
+	if (!spool->complete || strcmp(spool->directory, HTTPD_UPGRADE_DIRECTORY) ||
+	    strcmp(spool->path, HTTPD_UPGRADE_IMAGE) ||
+	    lstat(spool->directory, &directory) != 0 || !S_ISDIR(directory.st_mode) ||
+	    directory.st_uid != 0 || (directory.st_mode & 0777) != 0700 ||
+	    lstat(spool->path, &image) != 0 || !S_ISREG(image.st_mode) ||
+	    image.st_uid != 0 || image.st_nlink != 1 || (image.st_mode & 0777) != 0600 ||
+	    image.st_dev != spool->identity.st_dev || image.st_ino != spool->identity.st_ino)
+		return 0;
+	if (spool->file &&
+	    (fstat(fileno(spool->file), &opened) != 0 ||
+	     opened.st_dev != image.st_dev || opened.st_ino != image.st_ino))
+		return 0;
+	return 1;
+}
+
+static int
+httpd_upgrade_spool_publish(struct httpd_restore_spool *spool)
+{
+	int fd, length, result = 0;
+	struct stat image;
+	char identity[96];
+
+	if (!httpd_upgrade_spool_valid(spool) || lstat(spool->path, &image) != 0)
+		return 0;
+	length = snprintf(identity, sizeof(identity), "%llu %llu %llu",
+		(unsigned long long)image.st_dev, (unsigned long long)image.st_ino,
+		(unsigned long long)image.st_size);
+	if (length <= 0 || length >= sizeof(identity))
+		return 0;
+	fd = open(HTTPD_UPGRADE_IDENTITY,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return 0;
+	if (fchmod(fd, 0600) != 0) {
+		close(fd);
+		unlink(HTTPD_UPGRADE_IDENTITY);
+		return 0;
+	}
+	if (write(fd, identity, length) == length && fsync(fd) == 0)
+		result = 1;
+	if (close(fd) != 0)
+		result = 0;
+	if (!result)
+		unlink(HTTPD_UPGRADE_IDENTITY);
+	return result;
+}
+
+static void
+httpd_upgrade_spool_clear(struct httpd_restore_spool *spool)
+{
+	struct stat directory;
+
+	if (spool->file)
+		fclose(spool->file);
+	if (!strcmp(spool->directory, HTTPD_UPGRADE_DIRECTORY) &&
+	    lstat(spool->directory, &directory) == 0 && S_ISDIR(directory.st_mode) &&
+	    directory.st_uid == 0 && (directory.st_mode & 0777) == 0700) {
+		unlink(HTTPD_UPGRADE_IMAGE);
+		unlink(HTTPD_UPGRADE_IDENTITY);
+		unlink("/tmp/httpd-upgrade/tcfw.bin");
+		unlink("/tmp/httpd-upgrade/tclinux.bin");
+		unlink("/tmp/httpd-upgrade/ras.bin");
+		rmdir(HTTPD_UPGRADE_DIRECTORY);
+	}
+	memset(spool, 0, sizeof(*spool));
 }
 
 static void
