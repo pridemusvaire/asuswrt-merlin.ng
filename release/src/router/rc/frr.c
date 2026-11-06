@@ -399,9 +399,11 @@ static void frr_create_dirs(void)
 	frr_get_config_dir(cfg_dir, sizeof(cfg_dir));
 
 	mkdir_if_none(cfg_dir);
-	
-	/* Set permissions */
-	chmod(cfg_dir, 0755);
+	if (chmod(cfg_dir, 0700) < 0 ||
+	    !frr_secure_config_file(daemons_path) ||
+	    !frr_secure_config_file(conf_path))
+		return 0;
+	return 1;
 }
 
 /*
