@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 /*
  * frr_web.c - FRR WebUI Backend Functions
  * AsusWRT-Merlin FRR Integration
@@ -47,6 +51,10 @@ static const char *const frr_vty_sockets[FRR_VTY_COUNT] = {
 	"/var/run/frr/daemons/bfdd.vty"
 };
 
+static const char *const frr_vty_daemons[FRR_VTY_COUNT] = {
+	"zebra", "bgpd", "bfdd"
+};
+
 struct frr_bgp_cache {
 	char neighbors[512];
 	char neighbor_as[512];
@@ -64,7 +72,124 @@ struct frr_command_output {
 	size_t len;
 };
 
-static const char *frr_vtysh_path(void)
+static int frr_daemon_pid_from_file(const char *daemon_name)
+{
+	char pid_file[128];
+	FILE *fp;
+	int pid;
+
+	if (!daemon_name || !*daemon_name || strchr(daemon_name, '/'))
+		return -1;
+	if (!strcmp(daemon_name, "watchfrr"))
+		strlcpy(pid_file, "/var/run/frr/watchfrr.pid", sizeof(pid_file));
+	else
+		snprintf(pid_file, sizeof(pid_file), "/var/run/frr/daemons/%s.pid", daemon_name);
+
+	fp = fopen(pid_file, "r");
+	if (!fp)
+		return -1;
+	if (fscanf(fp, "%d", &pid) != 1 || pid <= 1)
+		pid = -1;
+	fclose(fp);
+	return pid;
+}
+
+static int frr_daemon_process_matches(int pid, const char *daemon_name)
+{
+	char proc_path[64];
+	char daemon_path[128];
+	struct stat proc_stat;
+	struct stat daemon_stat;
+
+	if (pid <= 1 || !daemon_name || !*daemon_name || strchr(daemon_name, '/'))
+		return 0;
+	snprintf(proc_path, sizeof(proc_path), "/proc/%d/exe", pid);
+	snprintf(daemon_path, sizeof(daemon_path), "/usr/sbin/%s", daemon_name);
+	if (stat(proc_path, &proc_stat) < 0 || stat(daemon_path, &daemon_stat) < 0)
+		return 0;
+	return proc_stat.st_dev == daemon_stat.st_dev && proc_stat.st_ino == daemon_stat.st_ino;
+}
+
+static int frr_vty_peer_matches_daemon(int fd, enum frr_vty_daemon daemon)
+{
+	struct ucred credentials;
+	socklen_t credentials_len = sizeof(credentials);
+	int expected_pid;
+
+	if ((unsigned int)daemon >= FRR_VTY_COUNT ||
+	    getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_len) < 0 ||
+	    credentials_len != sizeof(credentials) || credentials.pid <= 1)
+		return 0;
+
+	expected_pid = frr_daemon_pid_from_file(frr_vty_daemons[daemon]);
+	return credentials.pid == expected_pid &&
+	       frr_daemon_process_matches(credentials.pid, frr_vty_daemons[daemon]);
+}
+
+static int frr_write_js_string_contents(webs_t wp, const char *value)
+{
+	const unsigned char *p = (const unsigned char *)(value ? value : "");
+	int ret = 0;
+
+	for (; *p; p++) {
+		if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+			ret += websWrite(wp, p[2] == 0xa8 ? "\\u2028" : "\\u2029");
+			p += 2;
+			continue;
+		}
+		switch (*p) {
+		case '"': ret += websWrite(wp, "\\\""); break;
+		case '\'': ret += websWrite(wp, "\\u0027"); break;
+		case '\\': ret += websWrite(wp, "\\\\"); break;
+		case '/': ret += websWrite(wp, "\\/"); break;
+		case '<': ret += websWrite(wp, "\\u003c"); break;
+		case '>': ret += websWrite(wp, "\\u003e"); break;
+		case '&': ret += websWrite(wp, "\\u0026"); break;
+		case '\b': ret += websWrite(wp, "\\b"); break;
+		case '\f': ret += websWrite(wp, "\\f"); break;
+		case '\n': ret += websWrite(wp, "\\n"); break;
+		case '\r': ret += websWrite(wp, "\\r"); break;
+		case '\t': ret += websWrite(wp, "\\t"); break;
+		default:
+			if (*p < 0x20)
+				ret += websWrite(wp, "\\u%04x", *p);
+			else
+				ret += websWrite(wp, "%c", *p);
+		}
+	}
+	return ret;
+}
+
+static int frr_write_json_string(webs_t wp, const char *value)
+{
+	int ret = websWrite(wp, "\"");
+	ret += frr_write_js_string_contents(wp, value);
+	ret += websWrite(wp, "\"");
+	return ret;
+}
+
+static int frr_write_json_script(webs_t wp, const char *json)
+{
+	const unsigned char *p = (const unsigned char *)(json ? json : "null");
+	int ret = 0;
+
+	for (; *p; p++) {
+		if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+			ret += websWrite(wp, p[2] == 0xa8 ? "\\u2028" : "\\u2029");
+			p += 2;
+		} else if (*p == '<')
+			ret += websWrite(wp, "\\u003c");
+		else if (*p == '>')
+			ret += websWrite(wp, "\\u003e");
+		else if (*p == '&')
+			ret += websWrite(wp, "\\u0026");
+		else
+			ret += websWrite(wp, "%c", *p);
+	}
+	return ret;
+}
+
+static int frr_socket_wait(int fd, int writing, time_t deadline)
 {
 	static const char *cached_path = NULL;
 	static int checked = 0;
@@ -153,6 +278,8 @@ static int frr_command_capture(const char *cmd, struct frr_command_output *outpu
 		close(pipefd[1]);
 		return 0;
 	}
+	if (!frr_vty_peer_matches_daemon(fd, daemon))
+		goto fail;
 
 	if (pid == 0) {
 		nullfd = open("/dev/null", O_WRONLY);
@@ -489,8 +616,8 @@ static int frr_write_route_origin_object(webs_t wp, const char *var_name, const 
 			while (*p && isspace((unsigned char)*p))
 				p++;
 
-			if (!*p || *p == '\n' || *p == '\r')
-				break;
+		ret += frr_write_json_string(wp, prefix_key);
+		ret += websWrite(wp, ":[");
 
 			token_start = p;
 			while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != '\n' && *p != '\r')
@@ -500,27 +627,81 @@ static int frr_write_route_origin_object(webs_t wp, const char *var_name, const 
 			if (token_end == token_start)
 				continue;
 
-			/* Learn protocol code/flags from first marker token(s). */
-			if (code == '\0') {
-				char *q;
-				for (q = token_start; q < token_end; q++) {
-					if (isalpha((unsigned char)*q) && code == '\0')
-						code = *q;
-					if (*q == '>' || *q == '*')
-						active = 1;
+			if (json_object_object_get_ex(route_obj, "protocol", &tmp))
+				proto = json_object_get_string(tmp);
+			if (json_object_object_get_ex(route_obj, "selected", &tmp))
+				active = json_object_get_boolean(tmp) ? 1 : 0;
+			if (json_object_object_get_ex(route_obj, "distance", &tmp))
+				dist = json_object_get_int(tmp);
+			if (json_object_object_get_ex(route_obj, "metric", &tmp))
+				metric = json_object_get_int(tmp);
+			if (json_object_object_get_ex(route_obj, "uptime", &tmp))
+				age = json_object_get_string(tmp);
+			if (json_object_object_get_ex(route_obj, "asPath", &tmp))
+				aspath = json_object_get_string(tmp);
+
+			/* Expand each nexthop into its own row for ECMP visibility */
+			if (json_object_object_get_ex(route_obj, "nexthops", &tmp) &&
+			    json_object_is_type(tmp, json_type_array)) {
+				int nh_n = json_object_array_length(tmp);
+
+				for (j = 0; j < nh_n; j++) {
+					json_object *nh = json_object_array_get_idx(tmp, j);
+					json_object *nh_val;
+					const char *nh_ip = "";
+					const char *nh_iface = "";
+					int nh_active = 0;
+					int direct = 0;
+
+					if (!nh) continue;
+
+					if (json_object_object_get_ex(nh, "ip", &nh_val))
+						nh_ip = json_object_get_string(nh_val);
+					if (json_object_object_get_ex(nh, "interfaceName", &nh_val))
+						nh_iface = json_object_get_string(nh_val);
+					if (json_object_object_get_ex(nh, "active", &nh_val))
+						nh_active = json_object_get_boolean(nh_val) ? 1 : 0;
+					if (json_object_object_get_ex(nh, "directlyConnected", &nh_val))
+						direct = json_object_get_boolean(nh_val) ? 1 : 0;
+
+					/* Skip recursive nexthops — the resolved FIB nexthop appears alongside */
+					if (json_object_object_get_ex(nh, "recursive", &nh_val) &&
+					    json_object_get_boolean(nh_val))
+						continue;
+
+					if (wrote_entry)
+						ret += websWrite(wp, ",");
+
+					ret += websWrite(wp, "{\"proto\":");
+					ret += frr_write_json_string(wp, proto);
+					ret += websWrite(wp, ",\"active\":%d,\"nhactive\":%d,\"nexthop\":",
+							active, nh_active);
+					ret += frr_write_json_string(wp, nh_ip);
+					ret += websWrite(wp, ",\"direct\":%d,\"iface\":", direct);
+					ret += frr_write_json_string(wp, nh_iface);
+					ret += websWrite(wp, ",\"dist\":%d,\"metric\":%d,\"age\":",
+							dist, metric);
+					ret += frr_write_json_string(wp, age);
+					ret += websWrite(wp, ",\"aspath\":");
+					ret += frr_write_json_string(wp, aspath);
+					ret += websWrite(wp, "}");
+
+					wrote_entry = 1;
 				}
 			}
 
-			/* Additional standalone flags like '*' can appear as separate token. */
-			if ((token_end - token_start) == 1 &&
-			    (token_start[0] == '>' || token_start[0] == '*')) {
-				active = 1;
-				continue;
-			}
-
-			if (frr_is_route_prefix_token(token_start)) {
-				prefix = token_start;
-				break;
+			/* Handle routes without nexthop entries (e.g. blackhole) */
+			if (!wrote_entry) {
+				ret += websWrite(wp, "{\"proto\":");
+				ret += frr_write_json_string(wp, proto);
+				ret += websWrite(wp, ",\"active\":%d,\"nhactive\":%d,\"nexthop\":\"\","
+						"\"direct\":0,\"iface\":\"\",\"dist\":%d,\"metric\":%d,\"age\":",
+						active, active, dist, metric);
+				ret += frr_write_json_string(wp, age);
+				ret += websWrite(wp, ",\"aspath\":");
+				ret += frr_write_json_string(wp, aspath);
+				ret += websWrite(wp, "}");
+				wrote_entry = 1;
 			}
 		}
 
@@ -817,7 +998,69 @@ static int frr_bgp_runtime_ready(void)
 	if (!frr_daemon_running("bgpd"))
 		return 0;
 
-	return 1;
+	if (!map)
+		return websWrite(wp, "null");
+
+	if (!frr_daemon_running("bgpd")) {
+		available = 1;
+		goto out;
+	}
+	if (!frr_daemon_capture(FRR_VTY_BGPD, FRR_BGP_SUMMARY_CMD, &output))
+		goto out;
+
+	root = json_tokener_parse(output.data);
+	frr_command_output_free(&output);
+
+	if (!root || !json_object_is_type(root, json_type_object))
+		goto out;
+
+	if (!json_object_object_get_ex(root, "ipv4Unicast", &afi_obj) ||
+	    !json_object_is_type(afi_obj, json_type_object))
+		goto out;
+
+	if (!json_object_object_get_ex(afi_obj, "peers", &peers_obj) ||
+	    !json_object_is_type(peers_obj, json_type_object))
+		goto out;
+
+	available = 1;
+	json_object_object_foreach(peers_obj, peer_ip, peer_obj) {
+		json_object *tmp;
+		json_object *peer_info;
+		json_object *status;
+		const char *state = "Unknown";
+
+		if (!json_object_is_type(peer_obj, json_type_object))
+			continue;
+
+		if (json_object_object_get_ex(peer_obj, "state", &tmp)) {
+			state = json_object_get_string(tmp);
+			if (!state)
+				state = "Unknown";
+		}
+
+		peer_info = json_object_new_object();
+		if (!peer_info)
+			continue;
+		status = json_object_new_string(state);
+		if (status)
+			json_object_object_add(peer_info, "status", status);
+		if (!strcmp(state, "Established") &&
+		    json_object_object_get_ex(peer_obj, "peerUptimeMsec", &tmp) &&
+		    json_object_is_type(tmp, json_type_int)) {
+			json_object *uptime = json_object_new_int64(json_object_get_int64(tmp) / 1000);
+			if (uptime)
+				json_object_object_add(peer_info, "uptime", uptime);
+		}
+		json_object_object_add(map, peer_ip, peer_info);
+	}
+
+out:
+	if (root)
+		json_object_put(root);
+	ret = available ? frr_write_json_script(wp,
+		json_object_to_json_string_ext(map, JSON_C_TO_STRING_PLAIN)) : websWrite(wp, "null");
+	json_object_put(map);
+	return ret;
 }
 
 static int frr_bfd_runtime_ready(void)
@@ -827,7 +1070,26 @@ static int frr_bfd_runtime_ready(void)
 	if (!frr_daemon_running("bfdd"))
 		return 0;
 
-	return 1;
+			if (!*address || !(peer_info = json_object_new_object()))
+				continue;
+
+			status = json_object_new_string(frr_ui_string(peer, "status"));
+			if (status)
+				json_object_object_add(peer_info, "status", status);
+			if (json_object_object_get_ex(peer, "uptime", &uptime) &&
+			    json_object_is_type(uptime, json_type_int)) {
+				json_object *seconds = json_object_new_int64(json_object_get_int64(uptime));
+				if (seconds)
+					json_object_object_add(peer_info, "uptime", seconds);
+			}
+			json_object_object_add(map, address, peer_info);
+		}
+	}
+	ret = frr_write_json_script(wp,
+		json_object_to_json_string_ext(map, JSON_C_TO_STRING_PLAIN));
+	if (root) json_object_put(root);
+	json_object_put(map);
+	return ret;
 }
 
 static int frr_extract_bfd_config_from_conf(char *peer, size_t peer_len,
@@ -928,36 +1190,9 @@ static int frr_extract_bfd_config_from_conf(char *peer, size_t peer_len,
 /* Check if a FRR daemon is running */
 int frr_daemon_running(const char *daemon_name)
 {
-	char pid_file[128];
-	FILE *fp;
-	int pid;
-	char proc_path[128];
-	struct stat st;
+	int pid = frr_daemon_pid_from_file(daemon_name);
 
-	/* Construct PID file path */
-	if (strcmp(daemon_name, "watchfrr") == 0)
-		strlcpy(pid_file, "/var/run/frr/watchfrr.pid", sizeof(pid_file));
-	else
-		snprintf(pid_file, sizeof(pid_file), "/var/run/frr/daemons/%s.pid", daemon_name);
-
-	/* Check if PID file exists */
-	fp = fopen(pid_file, "r");
-	if (!fp)
-		return 0;
-
-	/* Read PID from file */
-	if (fscanf(fp, "%d", &pid) != 1) {
-		fclose(fp);
-		return 0;
-	}
-	fclose(fp);
-
-	/* Check if process exists */
-	snprintf(proc_path, sizeof(proc_path), "/proc/%d", pid);
-	if (stat(proc_path, &st) == 0)
-		return 1;
-
-	return 0;
+	return frr_daemon_process_matches(pid, daemon_name);
 }
 
 /* Get daemon uptime in seconds */
@@ -1021,19 +1256,59 @@ int ej_get_frr_daemon_status(int eid, webs_t wp, int argc, char_t **argv)
 /* ASP function: Get BGP configuration */
 int ej_get_frr_bgp_config(int eid, webs_t wp, int argc, char_t **argv)
 {
-	char *bgp_enable = nvram_safe_get("frr_bgp_enable");
-	char *bgp_as = nvram_safe_get("frr_bgp_as");
-	char *bgp_neighbors = nvram_safe_get("frr_bgp_neighbor");
-	char *bgp_neighbor_as = nvram_safe_get("frr_bgp_neighbor_as");
-	int ret = 0;
-
-	ret += websWrite(wp, "{\n");
-	ret += websWrite(wp, "  \"enabled\": %d,\n", atoi(bgp_enable));
-	ret += websWrite(wp, "  \"as_number\": \"%s\",\n", bgp_as);
-	ret += websWrite(wp, "  \"neighbors\": \"%s\",\n", bgp_neighbors);
-	ret += websWrite(wp, "  \"neighbor_as\": \"%s\"\n", bgp_neighbor_as);
-	ret += websWrite(wp, "}\n");
-
+	char directory[160];
+	char path[192];
+	char *data;
+	char *daemons;
+	size_t length;
+	json_object *config;
+	struct frr_command_output running_output;
+	int ret;
+	size_t index;
+	int read_error = 0;
+	strlcpy(directory, nvram_safe_get("frr_config_dir"), sizeof(directory));
+	if (!*directory || directory[0] != '/' || strstr(directory, ".."))
+		strlcpy(directory, "/jffs/configs/frr", sizeof(directory));
+	length = strlen(directory);
+	while (length > 1 && (directory[length - 1] == '/' || directory[length - 1] == '.'))
+		directory[--length] = '\0';
+	if (!strcmp(directory, "/etc")) strlcpy(directory, "/jffs/configs/frr", sizeof(directory));
+	snprintf(path, sizeof(path), "%s/frr.conf", directory);
+	data = frr_ui_read_file(path);
+	if (!data && errno == ENOENT) data = frr_ui_read_file("/etc/frr.conf");
+	if (!data && errno != ENOENT) read_error = 1;
+	config = frr_ui_parse(data ? data : "");
+	if (!config) { free(data); return websWrite(wp, "{\"error\":\"FRR configuration could not be parsed\"}"); }
+	if (frr_daemon_running("bgpd") &&
+	    frr_daemon_capture(FRR_VTY_BGPD, FRR_RUNNING_CONFIG_CMD, &running_output)) {
+		json_object *running = frr_ui_parse(running_output.data);
+		if (running) {
+			const char *keys[] = {"frr_bgp_enable", "frr_bgp_as", "frr_bgp_networks", "bgp_peers"};
+			for (index = 0; index < sizeof(keys) / sizeof(keys[0]); index++) {
+				json_object *value;
+				if (json_object_object_get_ex(running, keys[index], &value))
+					json_object_object_add(config, keys[index], json_object_get(value));
+				else
+					json_object_object_del(config, keys[index]);
+			}
+			json_object_put(running);
+		}
+		frr_command_output_free(&running_output);
+	}
+	json_object_object_add(config, "exists", json_object_new_boolean(data != NULL));
+	if (read_error) frr_ui_set(config, "error", "FRR configuration could not be read safely");
+	frr_ui_set(config, "frr_config_dir", directory);
+	frr_ui_set(config, "frr_enable", nvram_safe_get("frr_enable"));
+	snprintf(path, sizeof(path), "%s/daemons", directory);
+	daemons = frr_ui_read_file(path);
+	if (!daemons && errno == ENOENT) daemons = frr_ui_read_file("/etc/daemons");
+	if (daemons) frr_ui_parse_daemons(config, daemons);
+	else if (errno != ENOENT) frr_ui_set(config, "error", "FRR daemon configuration could not be read safely");
+	ret = frr_write_json_script(wp,
+		json_object_to_json_string_ext(config, JSON_C_TO_STRING_PLAIN));
+	json_object_put(config);
+	free(data);
+	free(daemons);
 	return ret;
 }
 
@@ -1051,11 +1326,14 @@ int ej_get_frr_bgp_neighbor_list(int eid, webs_t wp, int argc, char_t **argv)
 	if (*bgp_neighbors)
 		return websWrite(wp, "%s", bgp_neighbors);
 
-	if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
-	    parsed_neighbor_as, sizeof(parsed_neighbor_as),
-	    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
-	    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
-		return websWrite(wp, "%s", parsed_neighbors);
+	/* If BGP daemon is running, try to extract runtime-discovered peers from running config */
+	if (frr_daemon_running("bgpd")) {
+		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
+		    parsed_neighbor_as, sizeof(parsed_neighbor_as),
+		    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
+		    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
+			return frr_write_js_string_contents(wp, parsed_neighbors);
+	}
 
 	return 0;
 }
@@ -1071,14 +1349,14 @@ int ej_get_frr_bgp_neighbor_as_list(int eid, webs_t wp, int argc, char_t **argv)
 	if (!frr_bgp_runtime_ready())
 		return 0;
 
-	if (*bgp_neighbor_as)
-		return websWrite(wp, "%s", bgp_neighbor_as);
-
-	if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
-	    parsed_neighbor_as, sizeof(parsed_neighbor_as),
-	    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
-	    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
-		return websWrite(wp, "%s", parsed_neighbor_as);
+	/* Both lists come from runtime or neither does */
+	if (frr_daemon_running("bgpd")) {
+		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
+		    parsed_neighbor_as, sizeof(parsed_neighbor_as),
+		    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
+		    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
+			return frr_write_js_string_contents(wp, parsed_neighbor_as);
+	}
 
 	return 0;
 }
@@ -1094,14 +1372,13 @@ int ej_get_frr_bgp_neighbor_desc_list(int eid, webs_t wp, int argc, char_t **arg
 	if (!frr_bgp_runtime_ready())
 		return 0;
 
-	if (*bgp_neighbor_desc)
-		return websWrite(wp, "%s", bgp_neighbor_desc);
-
-	if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
-	    parsed_neighbor_as, sizeof(parsed_neighbor_as),
-	    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
-	    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
-		return websWrite(wp, "%s", parsed_neighbor_desc);
+	if (frr_daemon_running("bgpd")) {
+		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
+		    parsed_neighbor_as, sizeof(parsed_neighbor_as),
+		    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
+		    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
+			return frr_write_js_string_contents(wp, parsed_neighbor_desc);
+	}
 
 	return 0;
 }
@@ -1117,14 +1394,13 @@ int ej_get_frr_bgp_neighbor_src_list(int eid, webs_t wp, int argc, char_t **argv
 	if (!frr_bgp_runtime_ready())
 		return 0;
 
-	if (*bgp_neighbor_src)
-		return websWrite(wp, "%s", bgp_neighbor_src);
-
-	if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
-	    parsed_neighbor_as, sizeof(parsed_neighbor_as),
-	    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
-	    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
-		return websWrite(wp, "%s", parsed_neighbor_src);
+	if (frr_daemon_running("bgpd")) {
+		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
+		    parsed_neighbor_as, sizeof(parsed_neighbor_as),
+		    parsed_neighbor_desc, sizeof(parsed_neighbor_desc),
+		    parsed_neighbor_src, sizeof(parsed_neighbor_src)) > 0)
+			return frr_write_js_string_contents(wp, parsed_neighbor_src);
+	}
 
 	return 0;
 }
@@ -1178,9 +1454,13 @@ int ej_get_frr_bfd_config(int eid, webs_t wp, int argc, char_t **argv)
 
 	ret += websWrite(wp, "{\n");
 	ret += websWrite(wp, "  \"enabled\": %d,\n", atoi(bfd_enable));
-	ret += websWrite(wp, "  \"peer\": \"%s\",\n", peer_value);
-	ret += websWrite(wp, "  \"tx\": \"%s\",\n", tx_value);
-	ret += websWrite(wp, "  \"rx\": \"%s\"\n", rx_value);
+	ret += websWrite(wp, "  \"peer\": ");
+	ret += frr_write_json_string(wp, peer_value);
+	ret += websWrite(wp, ",\n  \"tx\": ");
+	ret += frr_write_json_string(wp, tx_value);
+	ret += websWrite(wp, ",\n  \"rx\": ");
+	ret += frr_write_json_string(wp, rx_value);
+	ret += websWrite(wp, "\n");
 	ret += websWrite(wp, "}\n");
 
 	return ret;
