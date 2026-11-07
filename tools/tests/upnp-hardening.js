@@ -5,13 +5,134 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '../..');
 const services = fs.readFileSync(path.join(root, 'release/src/router/rc/services.c'), 'utf8');
+const firewall = fs.readFileSync(path.join(root, 'release/src/router/rc/firewall.c'), 'utf8');
+const ovpnControl = fs.readFileSync(path.join(root, 'release/src/router/libovpn/openvpn_control.c'), 'utf8');
+const portInUse = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/portinuse.c'), 'utf8');
 const miniupnpd = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/miniupnpd.c'), 'utf8');
+const natpmp = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/natpmp.c'), 'utf8');
+const pcp = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/pcpserver.c'), 'utf8');
+const redirect = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/upnpredirect.c'), 'utf8');
+const iptRedirect = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/netfilter/iptcrdr.c'), 'utf8');
 const arrays = fs.readFileSync(path.join(root, 'release/src/router/httpd/data_arrays.c'), 'utf8');
 const page = fs.readFileSync(path.join(root, 'release/src/router/www/Main_IPTStatus_Content.asp'), 'utf8');
 const soap = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/upnpsoap.c'), 'utf8');
+const redirectHeader = fs.readFileSync(path.join(root, 'release/src/router/miniupnpd/upnpredirect.h'), 'utf8');
 const lan = fs.readFileSync(path.join(root, 'release/src/router/rc/lan.c'), 'utf8');
 const help = fs.readFileSync(path.join(root, 'release/src/router/www/help_content.js'), 'utf8');
 assert(help.includes('NAT-PMP and PCP are disabled in this mode'));
+
+assert.match(portInUse, /tcp6file = "\/proc\/net\/tcp6"/);
+assert.match(portInUse, /udp6file = "\/proc\/net\/udp6"/);
+assert.match(portInUse, /if \(!found\)[\s\S]*?proto == IPPROTO_TCP[\s\S]*?%\*32\[0-9A-Fa-f\]:%x[\s\S]*?tmp_port == eport/);
+const ovpnNatWriter = ovpnControl.match(/void ovpn_write_nat_rules\(FILE \*fp\)[\s\S]*?\n\}/)[0];
+assert.match(ovpnNatWriter, /unit <= OVPN_SERVER_MAX/);
+assert.match(ovpnNatWriter, /port < 1 \|\| port > 65535/);
+assert.match(ovpnNatWriter, /strcmp\(proto, "tcp"\).*strcmp\(proto, "udp"\)/);
+assert.match(ovpnNatWriter, /-A PREROUTING -p %s --dport %d -j ACCEPT/);
+const natBuilders = firewall.match(/void nat_setting2?\([\s\S]*?^\}/gm);
+assert.equal(natBuilders.length, 2);
+for (const natBuilder of natBuilders) {
+	assert(natBuilder.indexOf('ovpn_write_nat_rules(fp);') < natBuilder.indexOf('-j VSERVER'));
+}
+const multiWanBuilder = natBuilders.find(natBuilder => natBuilder.startsWith('void nat_setting2('));
+const multiWanWriter = multiWanBuilder.indexOf('ovpn_write_nat_rules(fp);');
+assert(multiWanWriter > multiWanBuilder.indexOf('if (!fp)'));
+assert(multiWanWriter < multiWanBuilder.indexOf('_dprintf("writting prerouting 2'));
+const natRestore = services.slice(services.indexOf('int start_nat_rules(void)'), services.indexOf('\nint stop_nat_rules(void)'));
+assert.match(natRestore, /eval\("iptables-restore", NAT_RULES\)/);
+assert(!natRestore.includes('run_ovpn_fw_nat_scripts'));
+
+const leaseReader = redirect.match(/static int\nlease_file_read_line\([\s\S]*?\n\}/)[0];
+const leaseReloadStart = redirect.indexOf('int reload_from_lease_file(void)');
+const leaseReloadEnd = redirect.indexOf('\n#ifdef LEASEFILE_USE_REMAINING_TIME\nvoid lease_file_rewrite', leaseReloadStart);
+const leaseReload = redirect.slice(leaseReloadStart, leaseReloadEnd);
+const leaseWriter = redirect.match(/static int\nlease_file_add\([\s\S]*?\n\}/)[0];
+assert.match(leaseReader, /fgetc\(fd\)/);
+assert.match(leaseReader, /length >= size - 1/);
+assert.match(leaseReader, /c == '\\0'/);
+assert.match(leaseReader, /if\s*\(invalid\)\s*return -1;/);
+assert.match(leaseReload, /while\(\(r = lease_file_read_line\(fd, line, sizeof\(line\)\)\) != 0\)/);
+assert.match(leaseReload, /if\s*\(r < 0\)[\s\S]*?continue;/);
+assert(leaseReload.indexOf('if (r < 0)') < leaseReload.indexOf('r = upnp_redirect('));
+assert(!leaseReload.includes('fgets(line'));
+assert.match(leaseWriter, /desc_len < 63/);
+assert.match(leaseWriter, /c != ':'/);
+assert.match(leaseWriter, /c != 0x7f/);
+
+const globalMappingLimit = Number(redirect.match(/#define UPNP_MAX_REDIRECTS (\d+)/)[1]);
+const clientMappingLimit = Number(redirect.match(/#define UPNP_MAX_REDIRECTS_PER_CLIENT (\d+)/)[1]);
+const redirectInternal = redirect.match(/int\nupnp_redirect_internal\([\s\S]*?\n\}/)[0];
+assert.equal(globalMappingLimit, 256);
+assert.equal(clientMappingLimit, 64);
+assert(redirectHeader.includes('#define UPNP_REDIRECT_LIMIT_REACHED -5'));
+assert.match(redirectInternal, /get_redirect_rule_counts\(iaddr, &rule_count, &per_client\) < 0 \|\|[\s\S]*?rule_count >= UPNP_MAX_REDIRECTS[\s\S]*?per_client >= UPNP_MAX_REDIRECTS_PER_CLIENT/);
+const mappingCounter = iptRedirect.match(/get_redirect_rule_counts\(const char \* iaddr, int \* total, int \* per_client\)[\s\S]*?\n\}/)[0];
+assert.match(mappingCounter, /iptc_init\("nat"\)/);
+assert.match(mappingCounter, /iptc_first_rule\(miniupnpd_nat_chain/);
+assert.match(mappingCounter, /\(\*total\)\+\+/);
+assert.match(mappingCounter, /mr->range\[0\]\.min_ip == address\.s_addr/);
+assert(redirectInternal.indexOf('UPNP_MAX_REDIRECTS_PER_CLIENT') < redirectInternal.indexOf('add_redirect_rule2('));
+assert.match(leaseReload, /r = upnp_redirect\(rhost, eport, iaddr, iport, proto, desc, leaseduration\);/);
+assert.match(redirectInternal, /add_redirect_rule2\(ext_if_name, rhost, eport, iaddr, iport, proto,/);
+assert.match(natpmp, /upnp_redirect_internal\([\s\S]*?resp\[3\] = 3/);
+assert.match(pcp, /upnp_redirect_internal\([\s\S]*?if \(r < 0\)\s*return PCP_ERR_NO_RESOURCES;/);
+assert.match(soap, /case UPNP_REDIRECT_LIMIT_REACHED:\s*SoapError\(h, 728, "NoPortMapsAvailable"\);/);
+assert.match(soap, /r != 0 && r != -1 && r != UPNP_REDIRECT_LIMIT_REACHED/);
+assert.match(soap, /r == 0 \|\| r == -1 \|\| r == UPNP_REDIRECT_LIMIT_REACHED/);
+assert.match(firewall, /fprintf\(fp, "-A FORWARD -i %s ! -o %s -j FUPNP\\n", wan_if, wan_if\);/);
+assert(!/fprintf\(fp, "-A FORWARD -j FUPNP\\n"\)/.test(firewall));
+
+function canAddMapping(mappings, address) {
+	if (mappings.length >= globalMappingLimit) return false;
+	return mappings.filter(mapping => mapping === address).length < clientMappingLimit;
+}
+const oneHostAtLimit = Array(clientMappingLimit).fill('192.168.1.10');
+assert(!canAddMapping(oneHostAtLimit, '192.168.1.10'));
+assert(canAddMapping(oneHostAtLimit, '192.168.1.20'));
+assert(canAddMapping([...oneHostAtLimit.slice(0, -1), ...Array(globalMappingLimit - clientMappingLimit).fill('192.168.1.20')], '192.168.1.10'));
+assert(!canAddMapping(Array(globalMappingLimit).fill('192.168.1.20'), '192.168.1.10'));
+
+function readLeaseRecords(input, capacity = 320) {
+	const bytes = Buffer.from(input, 'latin1');
+	const records = [];
+	let offset = 0;
+	while (offset < bytes.length) {
+		const line = [];
+		let invalid = false;
+		while (offset < bytes.length && bytes[offset] !== 10) {
+			const byte = bytes[offset++];
+			if (byte === 0 || line.length >= capacity - 1) invalid = true;
+			else if (!invalid) line.push(byte);
+		}
+		if (offset < bytes.length) offset++;
+		if (!invalid) records.push(Buffer.from(line).toString('latin1'));
+	}
+	return records;
+}
+
+const injectedTail = 'TCP:8080:192.168.1.20:8080:0:x';
+const boundaryPrefix = 'TCP:80:192.168.1.10:80:0:';
+const boundaryPadding = 'd'.repeat(319 - Buffer.byteLength(boundaryPrefix));
+const longLease = `${boundaryPrefix}${boundaryPadding}${injectedTail}`;
+assert.equal(Buffer.byteLength(boundaryPrefix + boundaryPadding), 319);
+const followingLease = 'UDP:5353:192.168.1.30:5353:0:valid';
+assert.deepEqual(readLeaseRecords(`${longLease}\n${followingLease}\n`), [followingLease]);
+assert.deepEqual(readLeaseRecords(`${'x'.repeat(319)}\n${followingLease}\n`), ['x'.repeat(319), followingLease]);
+assert.deepEqual(readLeaseRecords(`TCP:80:192.168.1.10:80:0:bad\0tail\n${followingLease}\n`), [followingLease]);
+
+function serializeLeaseDescription(input) {
+	const bytes = Buffer.from(input);
+	let output = '';
+	for (let index = 0; index < bytes.length && index < 63; index++) {
+		const byte = bytes[index];
+		if (byte >= 32 && byte !== 58 && byte !== 127) output += String.fromCharCode(byte);
+	}
+	return output;
+}
+const serializedDescription = serializeLeaseDescription(`${'a'.repeat(10)}:TCP\n:8080:192.168.1.20:8080:0:${'x'.repeat(80)}`);
+assert(Buffer.byteLength(serializedDescription) <= 63);
+assert(!/[\x00-\x1f\x7f:]/.test(serializedDescription));
+assert(Buffer.byteLength(`TCP:80:192.168.1.10:80:0:${serializedDescription}\n`) < 320);
 
 const protocolSetting = services.match(/upnp_mnp_enable = (nvram_get_int\("upnp_mnp"\)[^;]*);/)[1];
 const configuredProtocols = vm.runInNewContext(`(function(settings) {
@@ -152,7 +273,7 @@ assert.match(serializer, /case '\/': ret \+= websWrite\(wp, "\\\\\/"\)/);
 
 const showUpnp = page.match(/function show_upnp\(\) \{[\s\S]*?\n\}/)[0];
 for (const field of [0, 1, 2, 3, 5])
-    assert(showUpnp.includes(`htmlEnDeCode.htmlEncode(line[${field}]`), `UPnP field ${field} must be HTML-encoded`);
+	assert(showUpnp.includes(`htmlEnDeCode.htmlEncode(line[${field}]`), `UPnP field ${field} must be HTML-encoded`);
 
 const upnpBlock = { innerHTML: '' };
 const context = {
@@ -181,4 +302,4 @@ for (const payload of [
 	}
 }
 
-console.log('PASS: secure-mode NAT-PMP/PCP policy, guest UDP isolation, UPnP ownership, config hardening, and lease rendering (source/model checks, not firmware execution)');
+console.log('PASS: UPnP mapping caps, WAN-only filter traversal, NAT-PMP/PCP policy, guest isolation, and lease/config hardening (source/model checks, not firmware execution)');

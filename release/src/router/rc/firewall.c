@@ -4397,6 +4397,12 @@ TRACE_PT("writing Parental Control\n");
 
 	/* Drop the wrong state, INVALID, packets */
 	fprintf(fp, "-A FORWARD -m state --state INVALID -j %s\n", logdrop);
+
+	/* Add rule to jump to FUPNP chain when upnp is enabled */
+	snprintf(tmp, sizeof(tmp), "wan%d_upnp_enable", wan_primary_ifunit());
+	if (nvram_get_int(tmp) == 1)
+		fprintf(fp, "-A FORWARD -i %s ! -o %s -j FUPNP\n", wan_if, wan_if);
+
 //#if 0
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled()) {
