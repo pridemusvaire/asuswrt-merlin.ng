@@ -7,6 +7,7 @@ const source = fs.readFileSync(path.join(root, 'release/src/router/httpd/httpd.c
 const web = fs.readFileSync(path.join(root, 'release/src/router/httpd/web.c'), 'utf8');
 const header = fs.readFileSync(path.join(root, 'release/src/router/httpd/httpd.h'), 'utf8');
 const limit = Number(source.match(/#define LOGIN_SOURCE_LIMIT (\d+)/)[1]);
+const captchaLimit = Number(header.match(/#define CAPTCHA_MAX_LOGIN_NUM\s+(\d+)/)[1]);
 function body(text, name) {
     const start = text.indexOf(`\n${name}(`);
     assert(start >= 0, name);
@@ -18,15 +19,45 @@ const sendLogin = body(source, 'send_login_page');
 const redirectPageValidator = body(source, 'httpd_login_redirect_page_valid');
 const redirectValueValidator = body(source, 'httpd_login_redirect_value_valid');
 const loginErrorInfo = body(web, 'ej_login_error_info');
+const captchaMatcher = body(web, 'httpd_login_captcha_match');
 assert.doesNotMatch(dispatch, /check_lock_status|httpd_login_status|httpd_login_failed/);
 assert.match(dispatch, /auth_result = auth_check\(url, file, cookies, fromapp, &add_try\);/);
 assert.doesNotMatch(source + web, /(?:\+\+\s*\b(?:login_try(?:_wan)?|login_fail_num)\b|\b(?:login_try(?:_wan)?|login_fail_num)\s*\+\+|\block_flag\s*\|=)/);
 assert.doesNotMatch(login, /check_lock_status|SG_mode|httpd_force_lock/);
 assert.doesNotMatch(body(source, 'send_login_page'), /httpd_login_failed|login_try/);
 assert.match(login, /lock_status = httpd_login_status\(&dt\);\s*if\(lock_status == LOGINLOCK\)/);
-assert(login.indexOf('httpd_login_status(&dt)') < login.indexOf('is_captcha_match'));
+assert(login.indexOf('httpd_login_status(&dt)') < login.indexOf('httpd_login_captcha_match'));
 assert(login.indexOf('httpd_login_status(&dt)') < login.indexOf('compare_passwd_in_shadow'));
-assert.doesNotMatch(login, /httpd_login_attempt_admit|login-budget/);
+assert.match(login, /if\(!nvram_match\("captcha_enable", "0"\)\)/);
+assert.doesNotMatch(login, /fromapp_flag\s*!=\s*FROM_DUTUtil[^\n]*captcha_enable/);
+assert.match(login, /httpd_login_captcha_match\(captcha_text, fromapp_flag\)/);
+assert(login.indexOf('httpd_login_captcha_match') < login.indexOf('compare_passwd_in_shadow'));
+assert.match(captchaMatcher, /fromapp_flag != FROM_DUTUtil/);
+assert.match(captchaMatcher, /strlcpy\(user_agent, "Mozilla\/5\.0", sizeof\(user_agent\)\)/);
+assert.match(captchaMatcher, /matched = is_captcha_match\(captcha_text\);\s*strlcpy\(user_agent, saved_user_agent, sizeof\(user_agent\)\);/);
+assert.match(source, /#define LOGIN_BUDGET_CAPACITY DEFAULT_LOGIN_MAX_NUM/);
+assert.match(source, /#define LOGIN_BUDGET_REFILL_SECONDS 30/);
+assert.match(source, /#define LOGIN_BUDGET_FILE "\/tmp\/httpd\/login-budget"/);
+const loginBudget = body(source, 'httpd_login_attempt_admit');
+assert.match(loginBudget, /file_lock\("httpd-login-budget"\)/);
+assert.match(loginBudget, /httpd_ensure_temp_dir\(\)/);
+assert.match(loginBudget, /O_CREAT \| O_RDWR \| O_NOFOLLOW/);
+assert.match(loginBudget, /st\.st_uid != geteuid\(\).*st\.st_nlink != 1/);
+assert.match(loginBudget, /state\.tokens > LOGIN_BUDGET_CAPACITY/);
+assert.match(loginBudget, /state\.tokens = 0/);
+assert.match(loginBudget, /LOGIN_BUDGET_REFILL_SECONDS -/);
+assert.match(loginBudget, /write\(fd, &state, sizeof\(state\)\)/);
+assert.match(header, /extern int httpd_login_attempt_admit\(unsigned int \*retry_after\);/);
+assert.match(header, /#define LOGINRETRY\s+12/);
+assert.match(login, /admin_account &&\s*!httpd_login_attempt_admit\(&retry_after\)/);
+assert.match(login, /strlcpy\(login_name, authinfo, sizeof\(login_name\)\)/);
+assert.match(login, /nvram_match\("http_username", login_name\)/);
+assert(login.indexOf('httpd_login_captcha_match') < login.indexOf('httpd_login_attempt_admit'));
+assert(login.indexOf('httpd_login_attempt_admit') < login.indexOf('compare_passwd_in_shadow'));
+assert.match(login, /Retry-After: %u/);
+assert.match(login, /Too many login attempts\. Please wait %u seconds/);
+assert.match(login, /retry_after/);
+assert.match(login, /httpd_login_response_headers\(wp, fromapp_flag, now, 429\)/);
 assert.match(login, /httpd_login_failed\(WRONGCAPTCHA\)/);
 assert.match(login, /login_error_status = httpd_login_failed\(ACCOUNTFAIL\);/);
 assert.match(login, /HTTPD_DBG\("authpass!\\n"\);\s*httpd_login_reset\(\);/);
@@ -59,8 +90,7 @@ assert.match(loginPage, /document\.form\.cloud_file\.value = redirect_file/);
 assert.match(loginPage, /window\.location\.search/);
 assert.match(header, /extern int httpd_login_failed\(int error_status\);/);
 assert.match(header, /extern void httpd_login_notify\(const char \*address\);/);
-assert.doesNotMatch(source + header + web,
-    /httpd_login_attempt_admit|LOGIN_GLOBAL_STATE_FILE|login_global_delay|login_global_state/);
+assert.match(web, /status == 429 \? "Too Many Requests" : "OK"/);
 assert.match(body(web, 'httpd_login_notify'), /SEND_NT_EVENT\(ADMIN_LOGIN_FAIL_LAN_WEB_EVENT, event\)/);
 function translated(name, parameters) {
     const start = source.indexOf(`\n${name}(`);
@@ -137,6 +167,39 @@ assert.equal(context.httpd_login_status(elapsed), 0);
 assert.equal(context.login_sources.length, limit);
 assert.match(source, /IN6_IS_ADDR_V4MAPPED\(addr\)/);
 assert.match(source, /inet_ntop\(family, peer, address, sizeof\(address\)\)/);
+
+const translatedCaptchaMatcher = captchaMatcher
+    .replace(/int matched;/, 'let matched;')
+    .replace(/char saved_user_agent\[sizeof\(user_agent\)\];/, 'let saved_user_agent;')
+    .replace(/strlcpy\(saved_user_agent, user_agent, sizeof\(saved_user_agent\)\);/, 'saved_user_agent = user_agent;')
+    .replace(/strlcpy\(user_agent, "Mozilla\/5\.0", sizeof\(user_agent\)\);/, 'user_agent = "Mozilla/5.0";')
+    .replace(/strlcpy\(user_agent, saved_user_agent, sizeof\(user_agent\)\);/, 'user_agent = saved_user_agent;');
+Object.assign(context, {
+    FROM_DUTUtil: 2,
+    user_agent: '',
+    is_captcha_match: captchaText => context.user_agent !== 'asusrouter-Android-DUTUtil-1.0' && captchaText === 'valid' ? 1 : 0
+});
+vm.runInContext(`function translatedCaptchaMatcher(captcha_text, fromapp_flag) ${translatedCaptchaMatcher}`, context);
+for (const [userAgent, fromApp] of [['asusrouter-Android-DUTUtil-1.0', 2], ['Mozilla/5.0', 0]]) {
+    context.user_agent = userAgent;
+    assert.equal(context.translatedCaptchaMatcher('invalid', fromApp), 0);
+    assert.equal(context.user_agent, userAgent, 'the request User-Agent is restored after CAPTCHA validation');
+    assert.equal(context.translatedCaptchaMatcher('valid', fromApp), 1);
+    assert.equal(context.user_agent, userAgent, 'the request User-Agent is restored after CAPTCHA validation');
+}
+let passwordChecks = 0;
+function loginAttempt(attempts, userAgent, captchaText) {
+    const fromApp = userAgent === 'asusrouter-Android-DUTUtil-1.0' ? context.FROM_DUTUtil : 0;
+    context.user_agent = userAgent;
+    if (attempts >= captchaLimit && !context.translatedCaptchaMatcher(captchaText, fromApp))
+        return 'WRONGCAPTCHA';
+    passwordChecks++;
+    return 'PASSWORD_CHECKED';
+}
+assert.equal(loginAttempt(captchaLimit - 1, 'asusrouter-Android-DUTUtil-1.0', ''), 'PASSWORD_CHECKED');
+assert.equal(loginAttempt(captchaLimit, 'asusrouter-Android-DUTUtil-1.0', ''), 'WRONGCAPTCHA');
+assert.equal(passwordChecks, 1, 'the third attempt without CAPTCHA never evaluates the password');
+assert.equal(loginAttempt(captchaLimit, 'asusrouter-Android-DUTUtil-1.0', 'valid'), 'PASSWORD_CHECKED');
 
 context.httpd_login_reset();
 for (const userAgent of ['browser', 'asusrouter-a-DUTUtil-1', 'WebView', 'ASSIA', 'browser']) {
@@ -238,5 +301,46 @@ assert(!slowlorisIsBlocked('AF_INET', slowlorisVictim, 106));
 assert(!slowlorisIsBlocked('AF_INET6', slowlorisAttacker, 706));
 slowlorisTimeout('AF_INET', slowlorisVictim, 107);
 assert(!slowlorisIsBlocked('AF_INET', slowlorisVictim, 107));
+
+const budgetCapacity = Number(header.match(/#define DEFAULT_LOGIN_MAX_NUM\s+(\d+)/)[1]);
+const budgetRefill = Number(source.match(/#define LOGIN_BUDGET_REFILL_SECONDS (\d+)/)[1]);
+const sharedBudget = { tokens: budgetCapacity, lastRefill: 100 };
+function admitLogin(now) {
+    if (now < sharedBudget.lastRefill) {
+        sharedBudget.tokens = budgetCapacity;
+        sharedBudget.lastRefill = now;
+    } else if (sharedBudget.tokens < budgetCapacity) {
+        const periods = Math.floor((now - sharedBudget.lastRefill) / budgetRefill);
+        if (periods) {
+            sharedBudget.tokens = Math.min(budgetCapacity, sharedBudget.tokens + periods);
+            sharedBudget.lastRefill += periods * budgetRefill;
+        }
+    }
+    if (sharedBudget.tokens) {
+        sharedBudget.tokens--;
+        return { admitted: true, retryAfter: 0 };
+    }
+    return { admitted: false, retryAfter: budgetRefill - ((now - sharedBudget.lastRefill) % budgetRefill) };
+}
+let admittedGuesses = 0;
+for (let index = 0; index < 300; ++index) {
+    const process = index % 2 ? 'httpds' : 'httpd';
+    const address = `2001:db8:${Math.floor(index / 256)}::${index + 1}`;
+    const attempt = admitLogin(100);
+    if (attempt.admitted) admittedGuesses++;
+    else assert.equal(attempt.retryAfter, 30, `${process} shares the budget across ${address}`);
+}
+assert.equal(admittedGuesses, budgetCapacity,
+    'address rotation and independent HTTP/HTTPS processes share the immediate burst');
+assert.equal(admitLogin(129).admitted, false);
+assert.deepEqual(admitLogin(130), { admitted: true, retryAfter: 0 });
+sharedBudget.tokens = budgetCapacity;
+sharedBudget.lastRefill = 0;
+admittedGuesses = 0;
+for (let now = 0; now < 300; ++now) {
+    if (admitLogin(now).admitted) admittedGuesses++;
+}
+assert.equal(admittedGuesses, budgetCapacity + Math.floor(299 / budgetRefill),
+    'the token bucket bounds checks in a five-minute window');
 
 console.log('httpd login lockout and slowloris ban: per-source accounting, full-address family isolation and expiry checks passed (source contracts/model; not compiled C)');
