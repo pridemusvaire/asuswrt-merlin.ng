@@ -115,6 +115,9 @@ struct usockaddr {
 #define HTTPD_BODY_TIMEOUT_GRACE 5
 #define HTTPD_BODY_MIN_RATE 32768
 #define HTTPD_BODY_TIMEOUT_MAX 180
+#define HTTPD_RESPONSE_TIMEOUT_GRACE 5
+#define HTTPD_RESPONSE_MIN_RATE 32768
+#define HTTPD_RESPONSE_TIMEOUT_MAX 180
 #define HTTPD_SLOW_SOURCE_BLOCK 60
 #define HTTPD_SLOW_SOURCE_LIMIT 256
 
@@ -124,7 +127,8 @@ static volatile sig_atomic_t request_deadline_timed_out;
 static volatile sig_atomic_t request_deadline_seconds;
 static int request_deadline_body;
 static unsigned int request_previous_alarm;
-static void httpd_request_deadline_start(unsigned int timeout, int body_phase);
+static off_t httpd_response_size = -1;
+static void httpd_request_deadline_start(unsigned int timeout, int body_phase, int fd);
 static int httpd_request_deadline_stop(void);
 
 typedef struct conn_item {
@@ -1067,10 +1071,30 @@ send_content_page( int status, char* title, char* extra_header, char* text , int
 }
 
 static void
+httpd_response_deadline_start(void)
+{
+	unsigned int timeout = HTTPD_RESPONSE_TIMEOUT_MAX;
+	if (request_deadline_active)
+		return;
+	if (httpd_response_size >= 0) {
+		timeout = HTTPD_RESPONSE_TIMEOUT_GRACE +
+			((unsigned long)httpd_response_size + HTTPD_RESPONSE_MIN_RATE - 1) /
+			HTTPD_RESPONSE_MIN_RATE;
+		if (timeout > HTTPD_RESPONSE_TIMEOUT_MAX)
+			timeout = HTTPD_RESPONSE_TIMEOUT_MAX;
+	}
+	clearerr(conn_fp);
+	httpd_request_deadline_start(timeout, 0, fileno(conn_fp));
+	request_headers_complete = 1;
+	httpd_response_size = -1;
+}
+
+static void
 send_headers( int status, char* title, char* extra_header, char* mime_type, int fromapp)
 {
     time_t now;
     char timebuf[100];
+	httpd_response_deadline_start();
     (void) fprintf( conn_fp, "%s %d %s\r\n", PROTOCOL, status, title );
     (void) fprintf( conn_fp, "Server: %s\r\n", SERVER_NAME );
     (void) fprintf( conn_fp, "x-frame-options: SAMEORIGIN\r\n");
@@ -1110,6 +1134,7 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
 	char timebuf[100];
 	char asus_token[32]={0}, token_cookie[128] = {0};
 
+	httpd_response_deadline_start();
 	gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie));
 
     (void) fprintf( conn_fp, "%s %d %s\r\n", PROTOCOL, status, title );
@@ -1237,12 +1262,183 @@ int do_fwrite(const char *buffer, int len, FILE *stream)
 
 	while (n > 0) {
 		r = fwrite(buffer, 1, n, stream);
+		if (r == 0 && request_deadline_expired)
+			return -1;
 		if ((r == 0) && (errno != EINTR)) return -1;
 		buffer += r;
 		n -= r;
 	}
 
 	return r;
+}
+
+static int httpd_open_addon_file(const char *path)
+{
+	char alias[PATH_MAX], relative[PATH_MAX];
+	const char *name, *name_slash;
+	char *component, *slash;
+	struct stat st;
+	size_t alias_length;
+	int dirfd = -1, nextfd;
+
+	if (!path)
+		return -1;
+	if (!strncmp(path, "user/", 5))
+		name = path + 5;
+	else if (!strncmp(path, "ext/", 4))
+		name = path + 4;
+	else
+		return -2;
+
+	name_slash = strchr(name, '/');
+	if (!name_slash || name_slash == name || !name_slash[1])
+		return -1;
+	alias_length = (size_t)(name_slash - name);
+	if (alias_length >= sizeof(alias) ||
+	    (alias_length == 1 && name[0] == '.') ||
+	    (alias_length == 2 && name[0] == '.' && name[1] == '.'))
+		return -1;
+	memcpy(alias, name, alias_length);
+	alias[alias_length] = '\0';
+	if (strlcpy(relative, name_slash + 1, sizeof(relative)) >= sizeof(relative))
+		return -1;
+
+	dirfd = open("/tmp/var/wwwext", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) < 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
+		goto Error;
+	nextfd = openat(dirfd, alias, O_RDONLY | O_DIRECTORY | O_NONBLOCK);
+	if (nextfd < 0 || fstat(nextfd, &st) < 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+		if (nextfd >= 0)
+			close(nextfd);
+		goto Error;
+	}
+	close(dirfd);
+	dirfd = nextfd;
+	component = relative;
+	while (component && *component) {
+		slash = strchr(component, '/');
+		if (slash)
+			*slash = '\0';
+		if (!*component || !strcmp(component, ".") || !strcmp(component, ".."))
+			goto Error;
+		nextfd = openat(dirfd, component, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+				(slash ? O_DIRECTORY : 0));
+		if (nextfd < 0)
+			goto Error;
+		if (fstat(nextfd, &st) < 0 || st.st_uid != 0) {
+			close(nextfd);
+			goto Error;
+		}
+		if (slash) {
+			if (!S_ISDIR(st.st_mode) || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+				close(nextfd);
+				goto Error;
+			}
+			close(dirfd);
+			dirfd = nextfd;
+			component = slash + 1;
+		} else {
+			if (!S_ISREG(st.st_mode)) {
+				close(nextfd);
+				goto Error;
+			}
+			close(dirfd);
+			return nextfd;
+		}
+	}
+
+Error:
+	if (dirfd >= 0)
+		close(dirfd);
+	return -1;
+}
+
+static int httpd_open_webroot_file(const char *path)
+{
+	char requested[PATH_MAX], resolved[PATH_MAX], relative[PATH_MAX];
+	char *component, *slash;
+	struct stat st;
+	int dirfd = -1, nextfd, length;
+	int addon_fd = httpd_open_addon_file(path);
+
+	if (addon_fd != -2)
+		return addon_fd;
+
+	if (!path || !*path || path[0] == '/')
+		return -1;
+	length = snprintf(requested, sizeof(requested), "/www/%s", path);
+	if (length < 0 || (size_t)length >= sizeof(requested) ||
+	    !realpath(requested, resolved) || strncmp(resolved, "/www/", 5) != 0 ||
+	    strlcpy(relative, resolved + 5, sizeof(relative)) >= sizeof(relative))
+		return -1;
+
+	dirfd = open("/www", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) < 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
+		goto Error;
+
+	component = relative;
+	while (component && *component) {
+		slash = strchr(component, '/');
+		if (slash)
+			*slash = '\0';
+		if (!*component || !strcmp(component, ".") || !strcmp(component, ".."))
+			goto Error;
+
+		nextfd = openat(dirfd, component, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+				(slash ? O_DIRECTORY : 0));
+		if (nextfd < 0)
+			goto Error;
+		if (fstat(nextfd, &st) < 0 || st.st_uid != 0) {
+			close(nextfd);
+			goto Error;
+		}
+		if (slash) {
+			if (!S_ISDIR(st.st_mode) || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+				close(nextfd);
+				goto Error;
+			}
+			close(dirfd);
+			dirfd = nextfd;
+			component = slash + 1;
+		} else {
+			if (!S_ISREG(st.st_mode)) {
+				close(nextfd);
+				goto Error;
+			}
+			close(dirfd);
+			return nextfd;
+		}
+	}
+
+Error:
+	if (dirfd >= 0)
+		close(dirfd);
+	return -1;
+}
+
+static int httpd_web_file_size(const char *path, off_t *size)
+{
+	struct stat st;
+	int fd;
+
+	if (!path)
+		return 0;
+	if (path[0] == '/')
+		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	else
+		fd = httpd_open_webroot_file(path);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return 0;
+	}
+	*size = st.st_size;
+	close(fd);
+	return 1;
 }
 
 #if 0 //defined(GTAX6000)
@@ -1990,7 +2186,12 @@ handle_request(void)
 				}
 #endif
 			}
-			if(!strstr(file, ".cgi") && !strstr(file, "syslog.txt") && !(strstr(file,"uploadIconFile.tar")) && !(strstr(file,"backup_jffs.tar")) && !(strstr(file,"networkmap.tar")) && !(strstr(file,".CFG")) && !(strstr(file,".log")) && !check_if_file_exist(file)
+			httpd_response_size = -1;
+			if (handler->output == do_file && !httpd_web_file_size(file, &httpd_response_size)) {
+				send_error(404, "Not Found", (char*) 0, "File not found.");
+				return;
+			}
+			if(!strstr(file, ".cgi") && !strstr(file, "syslog.txt") && !(strstr(file,"uploadIconFile.tar")) && !(strstr(file,"backup_jffs.tar")) && !(strstr(file,"networkmap.tar")) && !(strstr(file,".CFG")) && !(strstr(file,".log")) && (handler->output != do_file && !check_if_file_exist(file))
 #ifdef RTCONFIG_USB_MODEM
 					&& !strstr(file, "modemlog.txt")
 #endif
@@ -3186,6 +3387,10 @@ reload_cert:
 						handle_request();
 					}
 				}
+				errno = 0;
+				fflush(conn_fp);
+				if (ferror(conn_fp))
+					httpd_slow_source_block(&request_peer);
 				request_timed_out = httpd_request_deadline_stop();
 				request_deadline_started = 0;
 				if (request_timed_out) {
@@ -3195,7 +3400,6 @@ reload_cert:
 #endif
 						item->fd = -1;
 				}
-				fflush(conn_fp);
 #ifdef RTCONFIG_HTTPS
 				if (!do_ssl && !request_timed_out)
 #else
