@@ -693,6 +693,17 @@ httpd_login_failed(int error_status)
 	return entry->error_status;
 }
 
+int
+httpd_login_captcha_failed(void)
+{
+	struct login_source *entry = login_source_get(1);
+	if (!entry)
+		return WRONGCAPTCHA;
+	entry->error_status = WRONGCAPTCHA;
+	entry->last_failure = (unsigned long)uptime();
+	return entry->error_status;
+}
+
 void
 httpd_login_reset(void)
 {
@@ -1262,6 +1273,131 @@ send_headers( int status, char* title, char* extra_header, char* mime_type, int 
     (void) fprintf( conn_fp, "\r\n" );
 }
 
+#define BROWSER_SESSION_LIMIT 64
+#define BROWSER_SESSION_MAX_AGE (24UL * 60 * 60)
+
+extern asus_token_t *head, *curr;
+
+static struct browser_session {
+	char token[33];
+	char referer_host[64];
+	unsigned long created;
+	unsigned long active;
+	int authenticated;
+} browser_sessions[BROWSER_SESSION_LIMIT];
+
+static void
+browser_session_remove(struct browser_session *session)
+{
+	asus_token_t *entry = head, *previous = NULL;
+
+	while (entry) {
+		if (!strcmp(entry->token, session->token)) {
+			if (previous)
+				previous->next = entry->next;
+			else
+				head = entry->next;
+			if (curr == entry)
+				curr = previous;
+			free(entry);
+			break;
+		}
+		previous = entry;
+		entry = entry->next;
+	}
+	memset(session, 0, sizeof(*session));
+}
+
+static void
+browser_session_expire(void)
+{
+	unsigned long now = uptime();
+	int minutes = nvram_get_int("http_autologout");
+	unsigned long idle;
+	int index;
+
+	if (minutes > 999)
+		minutes = 999;
+	idle = minutes > 0 ? (unsigned long)minutes * 60UL : 0;
+
+	for (index = 0; index < BROWSER_SESSION_LIMIT; ++index) {
+		struct browser_session *session = &browser_sessions[index];
+		if (!session->token[0])
+			continue;
+		if (now < session->created || now < session->active ||
+		    (idle && now - session->active >= idle) ||
+		    (!idle && now - session->created >= BROWSER_SESSION_MAX_AGE))
+			browser_session_remove(session);
+	}
+}
+
+void
+browser_session_register(const char *token, int fromapp, int authenticated)
+{
+	struct browser_session *slot = NULL;
+	int index;
+
+	if (fromapp || !token || !*token)
+		return;
+	browser_session_expire();
+	for (index = 0; index < BROWSER_SESSION_LIMIT; ++index) {
+		struct browser_session *session = &browser_sessions[index];
+		if (!session->token[0] || !strcmp(session->token, token)) {
+			slot = session;
+			break;
+		}
+		if (!slot || session->active < slot->active)
+			slot = session;
+	}
+	if (slot->token[0])
+		browser_session_remove(slot);
+	strlcpy(slot->token, token, sizeof(slot->token));
+	strlcpy(slot->referer_host, referer_host, sizeof(slot->referer_host));
+	slot->created = slot->active = uptime();
+	slot->authenticated = authenticated;
+}
+
+static struct browser_session *
+browser_session_find(const char *token)
+{
+	int index;
+
+	if (!token || !*token)
+		return NULL;
+	for (index = 0; index < BROWSER_SESSION_LIMIT; ++index) {
+		struct browser_session *session = &browser_sessions[index];
+		if (session->token[0] && !strcmp(session->token, token))
+			return session;
+	}
+	return NULL;
+}
+
+static void
+browser_session_touch(const char *cookies)
+{
+	const char *name = "asus_token", *value;
+	size_t length;
+	int index;
+
+	if (!cookies)
+		return;
+#ifdef RTCONFIG_HTTPS
+	if (do_ssl)
+		name = "asus_s_token";
+#endif
+	value = strstr(cookies, name);
+	if (!value || value[strlen(name)] != '=')
+		return;
+	value += strlen(name) + 1;
+	length = strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+	for (index = 0; index < BROWSER_SESSION_LIMIT; ++index) {
+		struct browser_session *session = &browser_sessions[index];
+		if (session->token[0] && strlen(session->token) == length &&
+		    !strncmp(value, session->token, length))
+			session->active = uptime();
+	}
+}
+
 static void
 send_token_headers( int status, char* title, char* extra_header, char* mime_type, int fromapp)
 {
@@ -1271,6 +1407,7 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
 
 	httpd_response_deadline_start();
 	gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie));
+	browser_session_register(asus_token, fromapp, 0);
 
     (void) fprintf( conn_fp, "%s %d %s\r\n", PROTOCOL, status, title );
     (void) fprintf( conn_fp, "Server: %s\r\n", SERVER_NAME );
@@ -1729,11 +1866,110 @@ int wave_handle_flag(char *url)
 
 int max_lock_time = MAX_LOGIN_BLOCK_TIME;
 
+static const char *httpd_parse_csrf_token(const char *cookies);
+
 int
 httpd_check_apply_origin(void)
 {
-	return request_referer != NULL && *request_referer != '\0' &&
-	       referer_check(request_referer, 0) == 0;
+	char normalized_origin[256];
+	char saved_referer_host[sizeof(referer_host)];
+	struct browser_session *session = browser_session_find(httpd_parse_csrf_token(cookies_buf));
+	int use_session_referer = session && session->authenticated && session->referer_host[0];
+	size_t length;
+	int result;
+
+	if (use_session_referer) {
+		strlcpy(saved_referer_host, referer_host, sizeof(saved_referer_host));
+		strlcpy(referer_host, session->referer_host, sizeof(referer_host));
+	}
+
+	if (request_origin) {
+		length = strcspn(request_origin, "\r\n");
+		if (!length || length >= sizeof(normalized_origin) - 1)
+			result = 0;
+		else {
+			memcpy(normalized_origin, request_origin, length);
+			normalized_origin[length] = '/';
+			normalized_origin[length + 1] = '\0';
+			result = referer_check(normalized_origin, 0) == 0;
+		}
+	}
+	else
+		result = request_referer != NULL && *request_referer != '\0' &&
+			referer_check(request_referer, 0) == 0;
+
+	if (use_session_referer)
+		strlcpy(referer_host, saved_referer_host, sizeof(referer_host));
+	return result;
+}
+
+static const char *
+httpd_parse_csrf_token(const char *cookies)
+{
+	static char token[33];
+	const char *name = "asus_token", *cursor, *value;
+	size_t name_length, value_length;
+
+	token[0] = '\0';
+#ifdef RTCONFIG_HTTPS
+	if (do_ssl)
+		name = "asus_s_token";
+#endif
+	name_length = strlen(name);
+	cursor = cookies ? cookies : "";
+	while (*cursor) {
+		while (*cursor == ' ' || *cursor == '\t' || *cursor == ';')
+			++cursor;
+		if (!*cursor)
+			break;
+		if (!strncmp(cursor, name, name_length) && cursor[name_length] == '=') {
+			value = cursor + name_length + 1;
+			value_length = strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+			if (value_length > 0 && value_length < sizeof(token) &&
+			    (value[value_length] == '\0' || value[value_length] == ';' ||
+			    value[value_length] == ' ' || value[value_length] == '\t' || value[value_length] == '\r' ||
+			    value[value_length] == '\n')) {
+				memcpy(token, value, value_length);
+				token[value_length] = '\0';
+				return token;
+			}
+			return "";
+		}
+		cursor = strchr(cursor, ';');
+		if (!cursor)
+			break;
+		++cursor;
+	}
+	return "";
+}
+
+const char *
+httpd_get_csrf_token(void)
+{
+	return httpd_parse_csrf_token(cookies_buf);
+}
+
+int
+httpd_check_csrf_token(const char *token)
+{
+	const char *expected = httpd_get_csrf_token();
+
+	return token && *expected && strlen(token) == strlen(expected) && !strcmp(token, expected);
+}
+
+static void
+browser_session_forget(const char *cookies)
+{
+	struct browser_session *session = browser_session_find(httpd_parse_csrf_token(cookies));
+	if (session)
+		browser_session_remove(session);
+}
+
+static int
+browser_session_authenticated(const char *cookies)
+{
+	struct browser_session *session = browser_session_find(httpd_parse_csrf_token(cookies));
+	return session && session->authenticated;
 }
 
 #define HTTPD_MAX_FORM_BODY (65535 - 1)
@@ -2620,15 +2856,25 @@ void http_login_timeout(uaddr *uip, char *cookies, int fromapp_flag)
 	now = uptime();
 	login_ts = atol(nvram_safe_get("login_timestamp"));
 
-	if ((!uaddr_is_unspecified(&login_uip) && !uaddr_is_equal(&login_uip, uip)) &&
+	if (fromapp_flag == 0 && browser_session_authenticated(cookies) &&
+	    (!uaddr_is_unspecified(&login_uip) && !uaddr_is_equal(&login_uip, uip)) &&
 	    ((unsigned long)(now-login_ts) > 60)) //one minitues
 	{
-		http_logout(&login_uip, cookies, fromapp_flag);
+		login_ip = 0; /* IPv6 compat */
+		memset(&login_uip, 0, sizeof(login_uip));
+		login_timestamp = 0;
+		nvram_set("login_ip", ""); /* IPv6 compat */
+		nvram_set("login_ip_str", "");
+		nvram_set("login_timestamp", "");
+		if (change_passwd == 1)
+			change_passwd = 0;
 	}
 }
 
 void http_logout(uaddr *uip, char *cookies, int fromapp_flag)
 {
+	if (fromapp_flag == 0 && !browser_session_authenticated(cookies))
+		return;
 	if ((uaddr_is_unspecified(uip) || uaddr_is_equal(uip, &login_uip)) && fromapp_flag == 0) {
 		login_ip = 0; /* IPv6 compat */
 		memset(&login_uip, 0, sizeof(login_uip));
@@ -2639,6 +2885,7 @@ void http_logout(uaddr *uip, char *cookies, int fromapp_flag)
 		nvram_set("login_timestamp", "");
 		memset(referer_host, 0, sizeof(referer_host));
 		delete_logout_from_list(cookies);
+		browser_session_forget(cookies);
 // 2008.03 James. {
 		if (change_passwd == 1) {
 			change_passwd = 0;
