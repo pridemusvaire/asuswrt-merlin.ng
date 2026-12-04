@@ -8,6 +8,43 @@
 #include <stdlib.h>
 #include <bcmnvram.h>
 
+/* Hostname validation ported from ion hardened phupdate.c, 2026-12-04 */
+static int ValidRedirectHost(const char *host, size_t length)
+{
+	size_t offset, label = 0;
+	int numeric = 1;
+	struct in_addr address;
+
+	if (length == 0 || length > 253) return 0;
+	for (offset = 0; offset < length; offset++)
+	{
+		unsigned char value = host[offset];
+		if (value == '.')
+		{
+			if (label == 0 || host[offset - 1] == '-') return 0;
+			label = 0;
+			continue;
+		}
+		if (!((value >= 'a' && value <= 'z') ||
+			(value >= 'A' && value <= 'Z') ||
+			(value >= '0' && value <= '9') || value == '-')) return 0;
+		if (label == 0 && value == '-') return 0;
+		if (++label > 63) return 0;
+		if (value < '0' || value > '9') numeric = 0;
+	}
+	if (host[length - 1] == '-') return 0;
+	if (numeric) return inet_pton(AF_INET, host, &address) == 1;
+	return 1;
+}
+
+static int ValidDdnsHostname(const char *host)
+{
+	size_t length = strnlen(host, 64);
+
+	return length <= 63 && ValidRedirectHost(host, length);
+}
+
+
 BOOL InitializeSockets(PHGlobal *phglobal)
 {
 	DestroySockets(phglobal);

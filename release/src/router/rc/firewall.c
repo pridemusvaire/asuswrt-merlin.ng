@@ -25,6 +25,7 @@
  */
 
 #include <rc.h>
+#include "rc_ipsec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@
 #include <arpa/inet.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <ifaddrs.h>
 #include <bcmnvram.h>
 #include <shutils.h>
 
@@ -8024,95 +8026,6 @@ static int restore_filter_rules(const char *rule_path, int ipv6)
 {
 	char log_path[PATH_MAX], failed_log[PATH_MAX], failed[PATH_MAX], redirect[PATH_MAX + 2];
 	char *argv[] = { ipv6 ? "ip6tables-restore" : "iptables-restore", (char *)rule_path, NULL };
-	int ret, attempt, have_log, have_failed;
-
-	have_log = snprintf(log_path, sizeof(log_path), "%s.restore.log", rule_path) < sizeof(log_path) &&
-		snprintf(failed_log, sizeof(failed_log), "%s.failed.log", rule_path) < sizeof(failed_log);
-	have_failed = snprintf(failed, sizeof(failed), "%s.failed", rule_path) < sizeof(failed);
-	if (have_log)
-		snprintf(redirect, sizeof(redirect), ">%s", log_path);
-	for (attempt = 0; attempt < 3; ++attempt) {
-		if (have_log)
-			unlink(log_path);
-		ret = _eval(argv, have_log ? redirect : NULL, 0, NULL);
-		if (!ret) {
-			if (have_log)
-				unlink(log_path);
-			return 0;
-		}
-		if (have_log && rename(log_path, failed_log) != 0)
-			logmessage("firewall", "could not save restore output for %s", rule_path);
-		logmessage("firewall", "%s: restore attempt %d failed (%d)", rule_path, attempt + 1, ret);
-		if (attempt == 0 && have_failed && log_restore_failure(rule_path, failed) == 0)
-			argv[1] = failed;
-		else if (attempt != 0 || !have_failed)
-			log_restore_failure(rule_path, NULL);
-		if (attempt < 2)
-			sleep(1);
-	}
-	return ret;
-}
-
-static int log_restore_failure(const char *rule_path, const char *failed)
-{
-	char line[256], restore_log[PATH_MAX];
-	FILE *fp;
-	int count;
-
-	if (snprintf(restore_log, sizeof(restore_log), "%s.failed.log", rule_path) < sizeof(restore_log) &&
-	    (fp = fopen(restore_log, "r")) != NULL) {
-		for (count = 0; count < 3 && fgets(line, sizeof(line), fp); ++count) {
-			line[strcspn(line, "\r\n")] = '\0';
-			logmessage("firewall", "%s: %s", restore_log, line);
-		}
-		fclose(fp);
-	}
-	if (failed) {
-		unlink(failed);
-		if (eval("cp", rule_path, failed) != 0) {
-			logmessage("firewall", "could not save failed rules %s", rule_path);
-			return -1;
-		}
-	}
-	return 0;
-}
-
-void rule_apply_checking(char *caller, int line, char *rule_path, int ret) {
-	if (ret) {
-		const char *rule_name = strrchr(rule_path, '/');
-		int fallback_ret;
-
-		rule_name = rule_name ? rule_name + 1 : rule_path;
-		logmessage(caller, "apply rules error(%d)", line);
-		if (!strcmp(rule_name, "filter.default") || !strcmp(rule_name, "filter_rules") ||
-		    !strcmp(rule_name, "filter_ipv6.default") || !strcmp(rule_name, "filter_rules_ipv6")) {
-			int ipv6 = !strcmp(rule_name, "filter_ipv6.default") || !strcmp(rule_name, "filter_rules_ipv6");
-			fallback_ret = apply_filter_fallback(ipv6);
-			logmessage(caller, "failed to apply %s rules (error %d); filter fallback %s",
-				rule_name, ret, fallback_ret == 0 ? "applied" : fallback_ret > 0 ? "emergency rules applied" : "failed");
-		} else if (!strcmp(rule_name, "nat_rules") || !strcmp(rule_name, "redirect_rules")) {
-			fallback_ret = disable_inbound_nat();
-			logmessage(caller, "failed to apply %s rules (error %d); inbound NAT fallback %s",
-				rule_name, ret, fallback_ret == 0 ? "applied" : "failed");
-		}
-	}
-	if (forward_policy == 0) {
-		forward_policy |= eval(iptables, "-A", "FORWARD", "-m", "state", "--state", "INVALID", "-j", "DROP");
-		forward_policy |= eval(iptables, "-A", "FORWARD", "-m", "mark", "--mark", guest_mask, "-j", "DROP");
-		if (forward_policy == 0) {
-			forward_policy |= eval(iptables, "-A", "FORWARD", "-i", "lo", "-o", "lo", "-j", "ACCEPT");
-			forward_policy |= eval(iptables, "-A", "FORWARD", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT");
-			if (valid_lan)
-				forward_policy |= eval(iptables, "-A", "FORWARD", "-i", lan_if, "-j", "ACCEPT");
-		}
-	}
-	return input_policy || forward_policy ? -1 : 1;
-}
-
-static int restore_filter_rules(const char *rule_path, int ipv6)
-{
-	char log_path[PATH_MAX], failed_log[PATH_MAX], failed[PATH_MAX], redirect[PATH_MAX + 2];
-	char *argv[] = { ipv6 ? "ip6tables-restore" : "iptables-restore", (char *)rule_path, NULL };
 	const char *rule_name = strrchr(rule_path, '/');
 	int ret, attempt, have_log, have_failed, max_attempts;
 
@@ -8171,11 +8084,21 @@ static int log_restore_failure(const char *rule_path, const char *failed)
 
 void rule_apply_checking(char *caller, int line, char *rule_path, int ret) {
 	if (ret) {
-		char dst_file[64];
+		const char *rule_name = strrchr(rule_path, '/');
+		int fallback_ret;
+
+		rule_name = rule_name ? rule_name + 1 : rule_path;
 		logmessage(caller, "apply rules error(%d)", line);
-		if (!check_if_dir_exist(ERR_RULES_PATH))
-			mkdir(ERR_RULES_PATH, 0777);
-		snprintf(dst_file, sizeof(dst_file), "%s/%s_%u", ERR_RULES_PATH, basename(rule_path), (unsigned int)time(NULL));
-		eval("cp", rule_path, dst_file);
+		if (!strcmp(rule_name, "filter.default") || !strcmp(rule_name, "filter_rules") ||
+		    !strcmp(rule_name, "filter_ipv6.default") || !strcmp(rule_name, "filter_rules_ipv6")) {
+			int ipv6 = !strcmp(rule_name, "filter_ipv6.default") || !strcmp(rule_name, "filter_rules_ipv6");
+			fallback_ret = apply_filter_fallback(ipv6);
+			logmessage(caller, "failed to apply %s rules (error %d); filter fallback %s",
+				rule_name, ret, fallback_ret == 0 ? "applied" : fallback_ret > 0 ? "emergency rules applied" : "failed");
+		} else if (!strcmp(rule_name, "nat_rules") || !strcmp(rule_name, "redirect_rules")) {
+			fallback_ret = disable_inbound_nat();
+			logmessage(caller, "failed to apply %s rules (error %d); inbound NAT fallback %s",
+				rule_name, ret, fallback_ret == 0 ? "applied" : "failed");
+		}
 	}
 }

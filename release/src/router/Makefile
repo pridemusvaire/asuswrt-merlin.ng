@@ -3772,7 +3772,7 @@ miniupnpd: $(IPTABLES) e2fsprogs miniupnpd/config.h
 	$(MAKE) -C $@ -f Makefile $(PARALLEL_BUILD) \
 	    IPTABLESPATH=$(TOP)/$(IPTABLES) \
 	    EXTRACFLAGS="-Os $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -idirafter$(KERNEL_HEADER_DIR) $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)), -I$(TOP)/shared) -ffunction-sections -fdata-sections -I$(TOP)/e2fsprogs/lib -I$(STAGEDIR)/usr/include" \
-	    LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(IPTC_LIBDIR) -L$(TOP)/e2fsprogs/lib -L$(STAGEDIR)/usr/lib" \
+	    LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(TOP)/libcap-ng/src/.libs -L$(IPTC_LIBDIR) -L$(TOP)/e2fsprogs/lib -L$(STAGEDIR)/usr/lib" \
 		LDLIBS="-Wl,--as-needed $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)),-L$(TOP)/shared -lshared -L$(TOP_PLATFORM)/nvram$(BCMEX)$(EX7) -lnvram $(if $(BCM_502L07P2),-L$(TOP_PLATFORM)/ethctl_lib -lethctl)) -luuid -lrt -lcap-ng $(IPTC_LIBS) $(if $(RTCONFIG_HND_ROUTER),-L$(TOP_PLATFORM)/wlcsm$(EXHND) -lwlcsm)"
 
 miniupnpd-clean:
@@ -3785,7 +3785,7 @@ miniupnpd_1.4: $(IPTABLES) shared/version.h
 	$(MAKE) -C $@ -f Makefile.asus \
 		IPTABLESPATH=$(TOP)/$(IPTABLES) \
 		EXTRACFLAGS="-Os $(EXTRACFLAGS) -ffunction-sections -fdata-sections" \
-		LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(IPTC_LIBDIR)" \
+		LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(TOP)/libcap-ng/src/.libs -L$(IPTC_LIBDIR)" \
 		LDLIBS="-Wl,--as-needed -lrt $(IPTC_LIBS)"
 
 miniupnpd_1.4-clean:

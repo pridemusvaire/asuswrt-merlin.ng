@@ -13,19 +13,22 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
-#include <signal.h>
 #include <fcntl.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 
 #include <bcmnvram.h>
 #include <shutils.h>
+#include <shared.h>
 
 #include "httpd.h"
 #include "frr_web.h"
+#include <json.h>
+#include <frr_ui_config.h>
 
 #define FRR_RUNNING_CONFIG_CMD  "show running-config"
 #define FRR_BGP_SUMMARY_CMD     "show bgp summary json"
@@ -64,7 +67,7 @@ struct frr_bgp_cache {
 	int valid;
 };
 
-static time_t frr_vtysh_backoff_until = 0;
+static time_t frr_daemon_backoff_until[FRR_VTY_COUNT] = {0};
 static struct frr_bgp_cache frr_bgp_cache = {{0}, {0}, {0}, {0}, 0, 0};
 
 struct frr_command_output {
@@ -191,203 +194,152 @@ static int frr_write_json_script(webs_t wp, const char *json)
 
 static int frr_socket_wait(int fd, int writing, time_t deadline)
 {
-	static const char *cached_path = NULL;
-	static int checked = 0;
-	static const char *const candidates[] = {
-		"/usr/bin/vtysh",
-		"/usr/sbin/vtysh",
-		"/bin/vtysh",
-		"/sbin/vtysh",
-		"/usr/lib/frr/vtysh",
-		NULL
-	};
-	int i;
-
-	if (checked)
-		return cached_path;
-
-	for (i = 0; candidates[i] != NULL; i++) {
-		if (access(candidates[i], X_OK) == 0) {
-			cached_path = candidates[i];
-			break;
-		}
-	}
-
-	checked = 1;
-	return cached_path;
-}
-
-static int frr_wait_child_until(pid_t pid, int *wait_status, time_t deadline)
-{
-	while (1) {
-		pid_t rc = waitpid(pid, wait_status, WNOHANG);
-
-		if (rc == pid)
-			return 1;
-
-		if (rc < 0) {
-			if (errno == EINTR)
-				continue;
-			return 0;
-		}
-
-		if (time(NULL) >= deadline)
-			return 0;
-
-		usleep(20000);
-	}
-}
-
-static int frr_command_capture(const char *cmd, struct frr_command_output *output)
-{
-	int pipefd[2];
-	int nullfd = -1;
-	pid_t pid;
-	int exit_code = -1;
-	int wait_status;
-	int sel;
-	int timed_out = 0;
-	fd_set rfds;
+	fd_set fds;
 	struct timeval tv;
-	char buffer[1024];
-	ssize_t bytes_read;
+	int result;
+	time_t now;
+
+	for (;;) {
+		now = time(NULL);
+		if (now >= deadline)
+			return 0;
+		FD_ZERO(&fds);
+		FD_SET(fd, &fds);
+		tv.tv_sec = deadline - now;
+		tv.tv_usec = 0;
+		result = select(fd + 1, writing ? NULL : &fds,
+				writing ? &fds : NULL, NULL, &tv);
+		if (result < 0 && errno == EINTR)
+			continue;
+		return result > 0;
+	}
+}
+
+static int frr_daemon_capture(enum frr_vty_daemon daemon, const char *cmd,
+			      struct frr_command_output *output)
+{
+	struct sockaddr_un address;
 	time_t deadline;
-	const char *vtysh;
-	char *const *argv;
+	int fd = -1;
+	int socket_error;
+	int trailer_seen = 0;
+	socklen_t error_len = sizeof(socket_error);
+	size_t sent = 0;
+	size_t used = 0;
+	size_t capacity = 4096;
+	size_t command_len;
+	ssize_t count;
+	char *terminator;
+	char *new_data;
+	const char *request;
+	int enabling;
 
-	if (!cmd || !*cmd || !output)
+	if (!output)
 		return 0;
-
-	if (frr_vtysh_backoff_until > 0 && time(NULL) < frr_vtysh_backoff_until)
-		return 0;
-
-	vtysh = frr_vtysh_path();
-	if (!vtysh)
-		return 0;
-
-	argv = (char *const[]){ (char *)vtysh, "-c", (char *)cmd, NULL };
-
 	memset(output, 0, sizeof(*output));
-
-	if (pipe(pipefd) != 0)
+	if (!cmd || (unsigned int)daemon >= FRR_VTY_COUNT)
+		return 0;
+	if (!((daemon == FRR_VTY_ZEBRA &&
+	       (!strcmp(cmd, FRR_SHOW_IP_ROUTE_CMD) || !strcmp(cmd, FRR_SHOW_IPV6_ROUTE_CMD) ||
+	        !strcmp(cmd, FRR_SHOW_IP_ROUTE_IPSEC_CMD) || !strcmp(cmd, FRR_SHOW_IPV6_ROUTE_IPSEC_CMD))) ||
+	      (daemon == FRR_VTY_BGPD && (!strcmp(cmd, FRR_BGP_SUMMARY_CMD) ||
+					  !strcmp(cmd, FRR_RUNNING_CONFIG_CMD))) ||
+	      (daemon == FRR_VTY_BFDD && (!strcmp(cmd, FRR_RUNNING_CONFIG_CMD) || !strcmp(cmd, FRR_BFD_PEERS_CMD)))))
+		return 0;
+	if (time(NULL) < frr_daemon_backoff_until[daemon])
 		return 0;
 
-	pid = fork();
-	if (pid < 0) {
-		close(pipefd[0]);
-		close(pipefd[1]);
-		return 0;
+	deadline = time(NULL) + FRR_DAEMON_TIMEOUT_SEC;
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		goto fail;
+	if (fd >= FD_SETSIZE || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+	    fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+		goto fail;
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	strcpy(address.sun_path, frr_vty_sockets[daemon]);
+	if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+		if (errno != EINPROGRESS || !frr_socket_wait(fd, 1, deadline))
+			goto fail;
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_len) < 0 ||
+		    socket_error != 0)
+			goto fail;
 	}
 	if (!frr_vty_peer_matches_daemon(fd, daemon))
 		goto fail;
 
-	if (pid == 0) {
-		nullfd = open("/dev/null", O_WRONLY);
-		if (nullfd >= 0) {
-			dup2(nullfd, STDERR_FILENO);
-			close(nullfd);
-		}
-		dup2(pipefd[1], STDOUT_FILENO);
-		close(pipefd[0]);
-		close(pipefd[1]);
-		execv(vtysh, argv);
-		_exit(127);
+	enabling = daemon == FRR_VTY_BFDD;
+	request = enabling ? "enable" : cmd;
+execute:
+	command_len = strlen(request) + 1;
+	while (sent < command_len) {
+		if (!frr_socket_wait(fd, 1, deadline))
+			goto fail;
+		count = send(fd, request + sent, command_len - sent, MSG_NOSIGNAL);
+		if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+			continue;
+		if (count <= 0)
+			goto fail;
+		sent += count;
 	}
 
-	close(pipefd[1]);
-	deadline = time(NULL) + FRR_VTYSH_TIMEOUT_SEC;
-
-	while (1) {
-		time_t now = time(NULL);
-		int remaining;
-
-		if (now >= deadline) {
-			timed_out = 1;
-			break;
+	output->data = malloc(capacity);
+	if (!output->data)
+		goto fail;
+	for (;;) {
+		if (used == capacity) {
+			if (capacity == FRR_MAX_CAPTURE_SIZE + 4)
+				goto fail;
+			capacity *= 2;
+			if (capacity > FRR_MAX_CAPTURE_SIZE + 4)
+				capacity = FRR_MAX_CAPTURE_SIZE + 4;
+			new_data = realloc(output->data, capacity);
+			if (!new_data)
+				goto fail;
+			output->data = new_data;
 		}
-
-		remaining = (int)(deadline - now);
-		FD_ZERO(&rfds);
-		FD_SET(pipefd[0], &rfds);
-		tv.tv_sec = remaining;
-		tv.tv_usec = 0;
-
-		sel = select(pipefd[0] + 1, &rfds, NULL, NULL, &tv);
-		if (sel < 0) {
-			if (errno == EINTR)
+		if (!frr_socket_wait(fd, 0, deadline))
+			goto fail;
+		count = recv(fd, output->data + used, capacity - used, 0);
+		if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+			continue;
+		if (count <= 0)
+			goto fail;
+		terminator = trailer_seen ? NULL : memchr(output->data + used, '\0', count);
+		used += count;
+		if (terminator) {
+			output->len = terminator - output->data;
+			trailer_seen = 1;
+		}
+		if (trailer_seen) {
+			if (used - output->len < 4)
 				continue;
-			break;
+			if (used - output->len != 4 || output->len >= FRR_MAX_CAPTURE_SIZE ||
+			    memcmp(output->data + output->len, "\0\0\0\0", 4) != 0)
+				goto fail;
+			if (enabling) {
+				free(output->data);
+				memset(output, 0, sizeof(*output));
+				sent = used = 0;
+				capacity = 4096;
+				trailer_seen = enabling = 0;
+				request = cmd;
+				goto execute;
+			}
+			close(fd);
+			frr_daemon_backoff_until[daemon] = 0;
+			return 1;
 		}
-
-		if (sel == 0) {
-			timed_out = 1;
-			break;
-		}
-
-		bytes_read = read(pipefd[0], buffer, sizeof(buffer) - 1);
-		if (bytes_read < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-
-		if (bytes_read == 0)
-			break;
-
-		if ((output->len + bytes_read) >= FRR_MAX_CAPTURE_SIZE)
-			bytes_read = FRR_MAX_CAPTURE_SIZE - output->len - 1;
-
-		if (bytes_read > 0) {
-			char *new_buf = realloc(output->data, output->len + bytes_read + 1);
-			if (!new_buf)
-				break;
-
-			output->data = new_buf;
-			memcpy(output->data + output->len, buffer, bytes_read);
-			output->len += bytes_read;
-			output->data[output->len] = '\0';
-		}
-
-		if (output->len >= (FRR_MAX_CAPTURE_SIZE - 1))
-			break;
 	}
 
-	close(pipefd[0]);
-
-	if (!timed_out && !frr_wait_child_until(pid, &wait_status, deadline))
-		timed_out = 1;
-
-	if (timed_out) {
-		kill(pid, SIGKILL);
-		while (waitpid(pid, &wait_status, 0) < 0 && errno == EINTR)
-			;
-		free(output->data);
-		output->data = NULL;
-		output->len = 0;
-		frr_vtysh_backoff_until = time(NULL) + FRR_VTYSH_RETRY_DELAY_SEC;
-		return 0;
-	}
-
-	if (WIFEXITED(wait_status))
-		exit_code = WEXITSTATUS(wait_status);
-
-	if (exit_code != 0) {
-		free(output->data);
-		output->data = NULL;
-		output->len = 0;
-		frr_vtysh_backoff_until = time(NULL) + FRR_VTYSH_RETRY_DELAY_SEC;
-		return 0;
-	}
-
-	if (!output->data) {
-		output->data = strdup("");
-		if (!output->data)
-			return 0;
-	}
-
-	frr_vtysh_backoff_until = 0;
-
-	return 1;
+fail:
+	if (fd >= 0)
+		close(fd);
+	free(output->data);
+	memset(output, 0, sizeof(*output));
+	frr_daemon_backoff_until[daemon] = time(NULL) + FRR_DAEMON_RETRY_DELAY_SEC;
+	return 0;
 }
 
 static void frr_command_output_free(struct frr_command_output *output)
@@ -402,163 +354,44 @@ static void frr_command_output_free(struct frr_command_output *output)
 
 static int frr_route_overlay_ready(void)
 {
-	if (!frr_daemon_running("watchfrr") || !frr_daemon_running("zebra"))
+	/*
+	 * Route queries use zebra's native VTY socket. Some deployments can run
+	 * zebra/bgpd without watchfrr supervision, so do not hard-require watchfrr.
+	 */
+	if (!frr_daemon_running("zebra"))
 		return 0;
 
 	return 1;
 }
 
-static const char *frr_route_proto_name(char code)
-{
-	switch (code) {
-	case 'B':
-		return "BGP";
-	case 'O':
-		return "OSPF";
-	case 'R':
-		return "RIP";
-	case 'I':
-		return "ISIS";
-	case 'S':
-		return "STATIC";
-	case 'K':
-		return "KERNEL";
-	case 'C':
-		return "CONNECTED";
-	case 'L':
-		return "LOCAL";
-	default:
-		return "DYNAMIC";
-	}
-}
-
-static int frr_is_route_prefix_token(const char *token)
-{
-	if (!token || !*token)
-		return 0;
-
-	if (strcmp(token, "default") == 0)
-		return 1;
-
-	if (strchr(token, '/'))
-		return 1;
-
-	return 0;
-}
-
-static void frr_copy_trimmed_token(char *dst, size_t dst_len, const char *src)
-{
-	const char *start;
-	const char *end;
-	size_t len;
-
-	if (!dst || dst_len == 0) {
-		return;
-	}
-
-	dst[0] = '\0';
-	if (!src || !*src)
-		return;
-
-	start = src;
-	while (*start && isspace((unsigned char)*start))
-		start++;
-
-	end = start;
-	while (*end && !isspace((unsigned char)*end) && *end != ',')
-		end++;
-
-	len = end - start;
-	if (len >= dst_len)
-		len = dst_len - 1;
-
-	memcpy(dst, start, len);
-	dst[len] = '\0';
-}
-
-static void frr_parse_route_details(const char *line, char *nexthop, size_t nexthop_len,
-		char *metric, size_t metric_len, char *iface, size_t iface_len)
-{
-	const char *via;
-	const char *connected;
-	const char *metric_start;
-	const char *slash;
-	const char *metric_end;
-	const char *comma;
-
-	if (nexthop && nexthop_len > 0)
-		nexthop[0] = '\0';
-	if (metric && metric_len > 0)
-		metric[0] = '\0';
-	if (iface && iface_len > 0)
-		iface[0] = '\0';
-
-	if (!line || !*line)
-		return;
-
-	metric_start = strchr(line, '[');
-	if (metric_start) {
-		slash = strchr(metric_start, '/');
-		metric_end = strchr(metric_start, ']');
-		if (slash && metric_end && slash < metric_end) {
-			char metric_buf[16];
-			size_t len = metric_end - slash - 1;
-
-			if (len >= sizeof(metric_buf))
-				len = sizeof(metric_buf) - 1;
-
-			memcpy(metric_buf, slash + 1, len);
-			metric_buf[len] = '\0';
-			frr_copy_trimmed_token(metric, metric_len, metric_buf);
-		}
-	}
-
-	via = strstr(line, " via ");
-	if (via) {
-		const char *iface_start;
-
-		via += 5;
-		frr_copy_trimmed_token(nexthop, nexthop_len, via);
-
-		comma = strchr(via, ',');
-		if (comma) {
-			iface_start = comma + 1;
-			while (*iface_start && (isspace((unsigned char)*iface_start) || *iface_start == ','))
-				iface_start++;
-			frr_copy_trimmed_token(iface, iface_len, iface_start);
-		}
-		return;
-	}
-
-	connected = strstr(line, " is directly connected");
-	if (connected) {
-		comma = strchr(connected, ',');
-		if (comma) {
-			const char *iface_start = comma + 1;
-			while (*iface_start && (isspace((unsigned char)*iface_start) || *iface_start == ','))
-				iface_start++;
-			frr_copy_trimmed_token(iface, iface_len, iface_start);
-		}
-	}
-}
-
-static int frr_write_route_origin_object(webs_t wp, const char *var_name, const char *cmd)
+/*
+ * Write a JS variable containing full FRR route origin data.
+ *
+ * Output: per-prefix array of route entries, one entry per nexthop.
+ * Each entry carries: proto, active, nhactive, nexthop, iface,
+ *                     dist, metric, age, aspath.
+ *
+ *   var frr_route_origin_v4 = {
+ *   "0.0.0.0/0":[{"proto":"kernel","active":1,"nhactive":1,
+ *                 "nexthop":"<gw>","iface":"<wan>",
+ *                 "dist":0,"metric":0,"age":"HH:MM:SS","aspath":""}],
+ *   "192.168.0.0/24":[{"proto":"bgp","active":1,"nhactive":1,
+ *                      "nexthop":"<peer>","iface":"<lan>",
+ *                      "dist":20,"metric":0,"age":"HH:MM:SS","aspath":"<ASN>"}],
+ *   };
+ *
+ * Multiple entries per prefix represent ECMP nexthops or competing routes.
+ * The JS table marks active (FIB-selected) routes with '+'.
+ */
+static int frr_write_route_origin_object(webs_t wp, const char *var_name, const char *cmd,
+					 int *valid)
 {
 	struct frr_command_output output;
-	char line[512];
-	char *cursor;
-	struct {
-		char prefix[64];
-		char proto[16];
-		char nexthop[64];
-		char metric[16];
-		char iface[32];
-		int active;
-	} routes[256];
-	int route_count = 0;
-	int i;
+	json_object *root = NULL;
 	int ret = 0;
+	int first_prefix = 1;
 
+	*valid = 0;
 	ret += websWrite(wp, "var %s = {\n", var_name);
 
 	if (!frr_route_overlay_ready()) {
@@ -566,65 +399,51 @@ static int frr_write_route_origin_object(webs_t wp, const char *var_name, const 
 		return ret;
 	}
 
-	if (!frr_command_capture(cmd, &output)) {
+	if (!frr_daemon_capture(FRR_VTY_ZEBRA, cmd, &output)) {
 		ret += websWrite(wp, "};\n");
 		return ret;
 	}
 
-	cursor = output.data;
-	while (cursor && *cursor) {
-		char *p = line;
-		char *line_end = strchr(cursor, '\n');
-		char *token_start;
-		char *token_end;
-		char *prefix;
-		char code = '\0';
-		int active = 0;
-		const char *proto;
-		size_t line_len;
-		char nexthop[64];
-		char metric[16];
-		char iface[32];
+	root = json_tokener_parse(output.data);
+	frr_command_output_free(&output);
 
-		if (line_end)
-			line_len = line_end - cursor + 1;
-		else
-			line_len = strlen(cursor);
+	if (!root || !json_object_is_type(root, json_type_object)) {
+		if (root) json_object_put(root);
+		ret += websWrite(wp, "};\n");
+		return ret;
+	}
 
-		if (line_len >= sizeof(line))
-			line_len = sizeof(line) - 1;
+	*valid = 1;
+	json_object_object_foreach(root, prefix_key, routes_arr) {
+		int n, i, j;
+		int wrote_entry = 0;
 
-		memcpy(line, cursor, line_len);
-		line[line_len] = '\0';
-
-		if (line_end)
-			cursor = line_end + 1;
-		else
-			cursor += line_len;
-
-		while (*p && isspace((unsigned char)*p))
-			p++;
-
-		if (!*p || *p == '\n' || *p == '\r')
+		if (!json_object_is_type(routes_arr, json_type_array))
 			continue;
 
-		if (strncmp(p, "Codes:", 6) == 0 || strncmp(p, "Gateway", 7) == 0)
+		n = json_object_array_length(routes_arr);
+		if (n == 0)
 			continue;
 
-		prefix = NULL;
-		while (*p) {
-			while (*p && isspace((unsigned char)*p))
-				p++;
+		if (!first_prefix)
+			ret += websWrite(wp, ",\n");
+		first_prefix = 0;
 
 		ret += frr_write_json_string(wp, prefix_key);
 		ret += websWrite(wp, ":[");
 
-			token_start = p;
-			while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != '\n' && *p != '\r')
-				p++;
+		/* Each element of the array is a route (protocol/nexthop combination) */
+		for (i = 0; i < n; i++) {
+			json_object *route_obj = json_object_array_get_idx(routes_arr, i);
+			json_object *tmp;
+			const char *proto = "kernel";
+			const char *age = "";
+			const char *aspath = "";
+			int active = 0;
+			int dist = 0;
+			int metric = 0;
 
-			token_end = p;
-			if (token_end == token_start)
+			if (!route_obj)
 				continue;
 
 			if (json_object_object_get_ex(route_obj, "protocol", &tmp))
@@ -705,69 +524,30 @@ static int frr_write_route_origin_object(webs_t wp, const char *var_name, const 
 			}
 		}
 
-		if (code == '\0' || !prefix)
-			continue;
-
-		frr_parse_route_details(line, nexthop, sizeof(nexthop), metric, sizeof(metric), iface, sizeof(iface));
-
-		proto = frr_route_proto_name(code);
-
-		for (i = 0; i < route_count; i++) {
-			if (!strcmp(routes[i].prefix, prefix)) {
-				if (active)
-					routes[i].active = 1;
-				if (!routes[i].nexthop[0] && nexthop[0])
-					strlcpy(routes[i].nexthop, nexthop, sizeof(routes[i].nexthop));
-				if (!routes[i].metric[0] && metric[0])
-					strlcpy(routes[i].metric, metric, sizeof(routes[i].metric));
-				if (!routes[i].iface[0] && iface[0])
-					strlcpy(routes[i].iface, iface, sizeof(routes[i].iface));
-				break;
-			}
-		}
-
-		if (i < route_count)
-			continue;
-
-		if (route_count >= 256)
-			continue;
-
-		memset(&routes[route_count], 0, sizeof(routes[route_count]));
-		strlcpy(routes[route_count].prefix, prefix, sizeof(routes[route_count].prefix));
-		strlcpy(routes[route_count].proto, proto, sizeof(routes[route_count].proto));
-		strlcpy(routes[route_count].nexthop, nexthop, sizeof(routes[route_count].nexthop));
-		strlcpy(routes[route_count].metric, metric, sizeof(routes[route_count].metric));
-		strlcpy(routes[route_count].iface, iface, sizeof(routes[route_count].iface));
-		routes[route_count].active = active ? 1 : 0;
-		route_count++;
+		ret += websWrite(wp, "]");
 	}
 
-	frr_command_output_free(&output);
+	if (!first_prefix)
+		ret += websWrite(wp, "\n");
 
-	for (i = 0; i < route_count; i++) {
-		ret += websWrite(wp,
-			"\"%s\":{\"proto\":\"%s\",\"active\":%d,\"nexthop\":\"%s\",\"metric\":\"%s\",\"iface\":\"%s\"},\n",
-			routes[i].prefix, routes[i].proto, routes[i].active,
-			routes[i].nexthop, routes[i].metric, routes[i].iface);
-	}
-
+	json_object_put(root);
 	ret += websWrite(wp, "};\n");
 	return ret;
 }
 
-static void frr_append_delimited(char *dst, size_t dst_len, const char *value)
+static void frr_append_delimited(char *dst, size_t dst_len, const char *value, int separator)
 {
 	size_t used;
 	size_t add;
 
-	if (!dst || dst_len == 0 || !value || !*value)
+	if (!dst || dst_len == 0 || !value)
 		return;
 
 	used = strlen(dst);
 	if (used >= (dst_len - 1))
 		return;
 
-	if (used > 0) {
+	if (separator) {
 		if (used + 1 >= dst_len)
 			return;
 		dst[used++] = '>';
@@ -782,37 +562,41 @@ static void frr_append_delimited(char *dst, size_t dst_len, const char *value)
 	dst[used + add] = '\0';
 }
 
-struct frr_neighbor_info {
-	char ip[64];
-	char asn[32];
-	char desc[96];
-	char src[64];
-};
-
-static int frr_find_neighbor(struct frr_neighbor_info *list, int count, const char *ip)
+static int frr_has_list_value(const char *value)
 {
-	int i;
+	const char *p = value;
 
-	for (i = 0; i < count; i++) {
-		if (!strcmp(list[i].ip, ip))
-			return i;
+	if (!p)
+		return 0;
+
+	while (*p) {
+		if (!isspace((unsigned char)*p) && *p != '>')
+			return 1;
+		p++;
 	}
 
-	return -1;
+	return 0;
 }
 
-/* Parse active lines like: neighbor <ip> remote-as <asn>, description, update-source. */
+/*
+ * Extract BGP peers from "show bgp summary json" via json-c.
+ *
+ * FRR 8.1 JSON structure:
+ *   {"ipv4Unicast":{"peers":{"<peer-ip>":{"remoteAs":<ASN>,"desc":"<name>","state":"Established"}}}}
+ *
+ * All configured peers (including non-Established) are returned so the WebUI
+ * shows the full configured neighbor list, not just active sessions.
+ */
 static int frr_extract_bgp_neighbors_from_conf(char *neighbors, size_t neighbors_len,
 		char *neighbor_as, size_t neighbor_as_len,
 		char *neighbor_desc, size_t neighbor_desc_len,
 		char *neighbor_src, size_t neighbor_src_len)
 {
-	char line[256];
-	char *cursor;
-	struct frr_neighbor_info entries[64];
-	int entry_count = 0;
-	int i;
 	struct frr_command_output output;
+	json_object *root = NULL;
+	json_object *afi_obj = NULL;
+	json_object *peers_obj = NULL;
+	int found = 0;
 
 	if (!neighbors || !neighbor_as || !neighbor_desc || !neighbor_src ||
 	    neighbors_len == 0 || neighbor_as_len == 0 ||
@@ -824,127 +608,57 @@ static int frr_extract_bgp_neighbors_from_conf(char *neighbors, size_t neighbors
 	neighbor_desc[0] = '\0';
 	neighbor_src[0] = '\0';
 
-	if (!frr_route_overlay_ready())
+	if (!frr_daemon_capture(FRR_VTY_BGPD, FRR_BGP_SUMMARY_CMD, &output))
 		return 0;
 
-	if (!frr_command_capture(FRR_RUNNING_CONFIG_CMD, &output))
-		return 0;
-
-	cursor = output.data;
-	while (cursor && *cursor) {
-		char *p = line;
-		char *line_end = strchr(cursor, '\n');
-		char ip[64];
-		char cmd[32];
-		char val[96];
-		int idx;
-		int i;
-		size_t line_len;
-
-		if (line_end)
-			line_len = line_end - cursor + 1;
-		else
-			line_len = strlen(cursor);
-
-		if (line_len >= sizeof(line))
-			line_len = sizeof(line) - 1;
-
-		memcpy(line, cursor, line_len);
-		line[line_len] = '\0';
-
-		if (line_end)
-			cursor = line_end + 1;
-		else
-			cursor += line_len;
-
-		while (*p && isspace((unsigned char)*p))
-			p++;
-
-		if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '!' || *p == '#')
-			continue;
-
-		if (strncmp(p, "neighbor", 8) != 0 || !isspace((unsigned char)p[8]))
-			continue;
-
-		p += 8;
-		while (*p && isspace((unsigned char)*p))
-			p++;
-
-		i = 0;
-		while (*p && !isspace((unsigned char)*p) && i < (int)(sizeof(ip) - 1))
-			ip[i++] = *p++;
-		ip[i] = '\0';
-
-		while (*p && isspace((unsigned char)*p))
-			p++;
-
-		i = 0;
-		while (*p && !isspace((unsigned char)*p) && i < (int)(sizeof(cmd) - 1))
-			cmd[i++] = *p++;
-		cmd[i] = '\0';
-
-		while (*p && isspace((unsigned char)*p))
-			p++;
-
-		if (!*cmd || !*p)
-			continue;
-
-		i = 0;
-		while (*p && *p != '\n' && *p != '\r' && i < (int)(sizeof(val) - 1))
-			val[i++] = *p++;
-		val[i] = '\0';
-
-		/* trim trailing spaces */
-		for (i = strlen(val) - 1; i >= 0; i--) {
-			if (!isspace((unsigned char)val[i]))
-				break;
-			val[i] = '\0';
-		}
-
-		if (!*ip)
-			continue;
-
-		idx = frr_find_neighbor(entries, entry_count, ip);
-		if (idx < 0) {
-			if (entry_count >= 64)
-				continue;
-			idx = entry_count++;
-			memset(&entries[idx], 0, sizeof(entries[idx]));
-			strlcpy(entries[idx].ip, ip, sizeof(entries[idx].ip));
-		}
-
-		if (!strcmp(cmd, "remote-as")) {
-			char *v = val;
-			i = 0;
-			while (*v && !isspace((unsigned char)*v) && i < (int)(sizeof(entries[idx].asn) - 1))
-				entries[idx].asn[i++] = *v++;
-			entries[idx].asn[i] = '\0';
-		}
-		else if (!strcmp(cmd, "description")) {
-			strlcpy(entries[idx].desc, val, sizeof(entries[idx].desc));
-		}
-		else if (!strcmp(cmd, "update-source")) {
-			char *v = val;
-			i = 0;
-			while (*v && !isspace((unsigned char)*v) && i < (int)(sizeof(entries[idx].src) - 1))
-				entries[idx].src[i++] = *v++;
-			entries[idx].src[i] = '\0';
-		}
-	}
-
+	root = json_tokener_parse(output.data);
 	frr_command_output_free(&output);
 
-	for (i = 0; i < entry_count; i++) {
-		if (!entries[i].asn[0])
+	if (!root || !json_object_is_type(root, json_type_object))
+		goto out;
+
+	/*
+	 * FRR 8.1: top level has "ipv4Unicast" (and optionally "ipv6Unicast").
+	 * We only need IPv4 for the peer list — the same peer IP appears in both
+	 * address families; using only ipv4Unicast avoids duplicates.
+	 */
+	if (!json_object_object_get_ex(root, "ipv4Unicast", &afi_obj) ||
+	    !json_object_is_type(afi_obj, json_type_object))
+		goto out;
+
+	if (!json_object_object_get_ex(afi_obj, "peers", &peers_obj) ||
+	    !json_object_is_type(peers_obj, json_type_object))
+		goto out;
+
+	json_object_object_foreach(peers_obj, peer_ip, peer_obj) {
+		json_object *tmp;
+		char asn_buf[32];
+		const char *desc = "";
+
+		if (!json_object_is_type(peer_obj, json_type_object))
 			continue;
 
-		frr_append_delimited(neighbors, neighbors_len, entries[i].ip);
-		frr_append_delimited(neighbor_as, neighbor_as_len, entries[i].asn);
-		frr_append_delimited(neighbor_desc, neighbor_desc_len, entries[i].desc);
-		frr_append_delimited(neighbor_src, neighbor_src_len, entries[i].src);
+		/* remoteAs is required */
+		if (!json_object_object_get_ex(peer_obj, "remoteAs", &tmp))
+			continue;
+		snprintf(asn_buf, sizeof(asn_buf), "%llu",
+			 (unsigned long long)json_object_get_int64(tmp));
+
+		/* desc is optional */
+		if (json_object_object_get_ex(peer_obj, "desc", &tmp))
+			desc = json_object_get_string(tmp);
+
+		frr_append_delimited(neighbors,     neighbors_len,     peer_ip, found);
+		frr_append_delimited(neighbor_as,   neighbor_as_len,   asn_buf, found);
+		frr_append_delimited(neighbor_desc, neighbor_desc_len, desc ? desc : "", found);
+		frr_append_delimited(neighbor_src,  neighbor_src_len,  "", found);
+
+		found = 1;
 	}
 
-	return strlen(neighbors) > 0;
+out:
+	if (root) json_object_put(root);
+	return found;
 }
 
 static int frr_get_bgp_neighbors_cached(char *neighbors, size_t neighbors_len,
@@ -985,18 +699,15 @@ static int frr_get_bgp_neighbors_cached(char *neighbors, size_t neighbors_len,
 	return 1;
 }
 
-static int frr_bgp_runtime_ready(void)
+static int frr_write_bgp_peer_info(webs_t wp)
 {
-	/*
-	 * If FRR stack isn't healthy, avoid showing stale values from NVRAM
-	 * or static config; UI should reflect current daemon status.
-	 */
-	if (!frr_daemon_running("watchfrr"))
-		return 0;
-	if (!frr_daemon_running("zebra"))
-		return 0;
-	if (!frr_daemon_running("bgpd"))
-		return 0;
+	struct frr_command_output output;
+	json_object *root = NULL;
+	json_object *afi_obj = NULL;
+	json_object *peers_obj = NULL;
+	json_object *map = json_object_new_object();
+	int available = 0;
+	int ret;
 
 	if (!map)
 		return websWrite(wp, "null");
@@ -1063,12 +774,25 @@ out:
 	return ret;
 }
 
-static int frr_bfd_runtime_ready(void)
+static int frr_write_bfd_peer_info(webs_t wp)
 {
-	if (!frr_daemon_running("watchfrr"))
-		return 0;
-	if (!frr_daemon_running("bfdd"))
-		return 0;
+	struct frr_command_output output;
+	json_object *root = NULL;
+	json_object *map = json_object_new_object();
+	size_t index;
+	int ret;
+	if (!map) return websWrite(wp, "{}");
+	if (frr_daemon_running("bfdd") && frr_daemon_capture(FRR_VTY_BFDD, FRR_BFD_PEERS_CMD, &output)) {
+		root = json_tokener_parse(output.data);
+		frr_command_output_free(&output);
+	}
+	if (root && json_object_is_type(root, json_type_array)) {
+		for (index = 0; index < json_object_array_length(root); index++) {
+			json_object *peer = json_object_array_get_idx(root, index);
+			json_object *peer_info;
+			json_object *status;
+			json_object *uptime;
+			const char *address = frr_ui_string(peer, "peer");
 
 			if (!*address || !(peer_info = json_object_new_object()))
 				continue;
@@ -1109,10 +833,7 @@ static int frr_extract_bfd_config_from_conf(char *peer, size_t peer_len,
 	tx[0] = '\0';
 	rx[0] = '\0';
 
-	if (!frr_bfd_runtime_ready())
-		return 0;
-
-	if (!frr_command_capture(FRR_RUNNING_CONFIG_CMD, &output))
+	if (!frr_daemon_capture(FRR_VTY_BFDD, FRR_RUNNING_CONFIG_CMD, &output))
 		return 0;
 
 	cursor = output.data;
@@ -1140,6 +861,10 @@ static int frr_extract_bfd_config_from_conf(char *peer, size_t peer_len,
 		while (*p && isspace((unsigned char)*p))
 			p++;
 
+		line_len = strlen(p);
+		while (line_len > 0 && isspace((unsigned char)p[line_len - 1]))
+			p[--line_len] = '\0';
+
 		if (!*p || *p == '\n' || *p == '\r')
 			continue;
 
@@ -1159,8 +884,11 @@ static int frr_extract_bfd_config_from_conf(char *peer, size_t peer_len,
 
 		if (!strncmp(p, "peer", 4) && isspace((unsigned char)p[4])) {
 			char *value = p + 4;
+			if (found_peer)
+				break;
 			while (*value && isspace((unsigned char)*value))
 				value++;
+			value[strcspn(value, " \t")] = '\0';
 			strlcpy(peer, value, peer_len);
 			found_peer = (*peer != '\0');
 			continue;
@@ -1249,6 +977,10 @@ int ej_get_frr_daemon_status(int eid, webs_t wp, int argc, char_t **argv)
 		ret += websWrite(wp, "  \"timestamp\": %lu\n", (unsigned long)time(NULL));
 	}
 
+	ret += websWrite(wp, ",\n  \"bgp_peers\": ");
+	ret += frr_enabled ? frr_write_bgp_peer_info(wp) : websWrite(wp, "{}");
+	ret += websWrite(wp, ",\n  \"bfd_peers\": ");
+	ret += frr_enabled ? frr_write_bfd_peer_info(wp) : websWrite(wp, "{}");
 	ret += websWrite(wp, "}\n");
 	return ret;
 }
@@ -1320,10 +1052,8 @@ int ej_get_frr_bgp_neighbor_list(int eid, webs_t wp, int argc, char_t **argv)
 	char parsed_neighbor_desc[768];
 	char parsed_neighbor_src[512];
 
-	if (!frr_bgp_runtime_ready())
-		return 0;
-
-	if (*bgp_neighbors)
+	/* If NVRAM has configured neighbors, use them */
+	if (frr_has_list_value(bgp_neighbors))
 		return websWrite(wp, "%s", bgp_neighbors);
 
 	/* If BGP daemon is running, try to extract runtime-discovered peers from running config */
@@ -1340,14 +1070,21 @@ int ej_get_frr_bgp_neighbor_list(int eid, webs_t wp, int argc, char_t **argv)
 
 int ej_get_frr_bgp_neighbor_as_list(int eid, webs_t wp, int argc, char_t **argv)
 {
+	char *bgp_neighbors = nvram_safe_get("frr_bgp_neighbor");
 	char *bgp_neighbor_as = nvram_safe_get("frr_bgp_neighbor_as");
 	char parsed_neighbors[512];
 	char parsed_neighbor_as[512];
 	char parsed_neighbor_desc[768];
 	char parsed_neighbor_src[512];
 
-	if (!frr_bgp_runtime_ready())
-		return 0;
+	/*
+	 * If NVRAM owns the neighbor list, stay in NVRAM for all fields.
+	 * Never mix NVRAM neighbors with runtime AS numbers — mismatched
+	 * counts corrupt the JS table.
+	 */
+	if (frr_has_list_value(bgp_neighbors))
+		return frr_has_list_value(bgp_neighbor_as)
+			? websWrite(wp, "%s", bgp_neighbor_as) : 0;
 
 	/* Both lists come from runtime or neither does */
 	if (frr_daemon_running("bgpd")) {
@@ -1363,14 +1100,16 @@ int ej_get_frr_bgp_neighbor_as_list(int eid, webs_t wp, int argc, char_t **argv)
 
 int ej_get_frr_bgp_neighbor_desc_list(int eid, webs_t wp, int argc, char_t **argv)
 {
+	char *bgp_neighbors = nvram_safe_get("frr_bgp_neighbor");
 	char *bgp_neighbor_desc = nvram_safe_get("frr_bgp_neighbor_desc");
 	char parsed_neighbors[512];
 	char parsed_neighbor_as[512];
 	char parsed_neighbor_desc[768];
 	char parsed_neighbor_src[512];
 
-	if (!frr_bgp_runtime_ready())
-		return 0;
+	if (frr_has_list_value(bgp_neighbors))
+		return frr_has_list_value(bgp_neighbor_desc)
+			? websWrite(wp, "%s", bgp_neighbor_desc) : 0;
 
 	if (frr_daemon_running("bgpd")) {
 		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
@@ -1385,14 +1124,16 @@ int ej_get_frr_bgp_neighbor_desc_list(int eid, webs_t wp, int argc, char_t **arg
 
 int ej_get_frr_bgp_neighbor_src_list(int eid, webs_t wp, int argc, char_t **argv)
 {
+	char *bgp_neighbors = nvram_safe_get("frr_bgp_neighbor");
 	char *bgp_neighbor_src = nvram_safe_get("frr_bgp_neighbor_src");
 	char parsed_neighbors[512];
 	char parsed_neighbor_as[512];
 	char parsed_neighbor_desc[768];
 	char parsed_neighbor_src[512];
 
-	if (!frr_bgp_runtime_ready())
-		return 0;
+	if (frr_has_list_value(bgp_neighbors))
+		return frr_has_list_value(bgp_neighbor_src)
+			? websWrite(wp, "%s", bgp_neighbor_src) : 0;
 
 	if (frr_daemon_running("bgpd")) {
 		if (frr_get_bgp_neighbors_cached(parsed_neighbors, sizeof(parsed_neighbors),
@@ -1403,6 +1144,11 @@ int ej_get_frr_bgp_neighbor_src_list(int eid, webs_t wp, int argc, char_t **argv
 	}
 
 	return 0;
+}
+
+int ej_get_frr_bgp_neighbor_status_map(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return frr_write_bgp_peer_info(wp);
 }
 
 /* ASP function: Get OSPF configuration */
@@ -1469,10 +1215,25 @@ int ej_get_frr_bfd_config(int eid, webs_t wp, int argc, char_t **argv)
 int ej_get_frr_route_origin_array(int eid, webs_t wp, int argc, char_t **argv)
 {
 	int ret = 0;
+	int valid_v4 = 0;
+	int valid_v6 = 0;
 
-	ret += websWrite(wp, "var frr_route_overlay_enabled = %d;\n", frr_route_overlay_ready() ? 1 : 0);
-	ret += frr_write_route_origin_object(wp, "frr_route_origin_v4", FRR_SHOW_IP_ROUTE_CMD);
-	ret += frr_write_route_origin_object(wp, "frr_route_origin_v6", FRR_SHOW_IPV6_ROUTE_CMD);
+	ret += frr_write_route_origin_object(wp, "frr_route_origin_v4", FRR_SHOW_IP_ROUTE_CMD, &valid_v4);
+	ret += frr_write_route_origin_object(wp, "frr_route_origin_v6", FRR_SHOW_IPV6_ROUTE_CMD, &valid_v6);
+	ret += websWrite(wp, "var frr_route_overlay_enabled = %d;\n", valid_v4 && valid_v6);
+
+	return ret;
+}
+
+int frr_write_ipsec_route_origin(webs_t wp)
+{
+	int ret = 0;
+	int valid_v4 = 0;
+	int valid_v6 = 0;
+
+	ret += frr_write_route_origin_object(wp, "frr_ipsec_route_v4", FRR_SHOW_IP_ROUTE_IPSEC_CMD, &valid_v4);
+	ret += frr_write_route_origin_object(wp, "frr_ipsec_route_v6", FRR_SHOW_IPV6_ROUTE_IPSEC_CMD, &valid_v6);
+	ret += websWrite(wp, "var frr_ipsec_overlay_enabled = %d;\n", valid_v4 && valid_v6);
 
 	return ret;
 }

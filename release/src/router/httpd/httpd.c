@@ -61,6 +61,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <assert.h>
 #include <sys/ioctl.h>
 #include <ctype.h>
@@ -121,11 +122,16 @@ struct usockaddr {
 #define HTTPD_RESPONSE_TIMEOUT_MAX 180
 #define HTTPD_SLOW_SOURCE_BLOCK 60
 #define HTTPD_SLOW_SOURCE_LIMIT 256
+#define HTTPD_SLOWLORIS_SOURCE_LIMIT 256
+#define HTTPD_SLOWLORIS_ATTEMPT_LIMIT 7
+#define HTTPD_SLOWLORIS_WINDOW 600
+#define HTTPD_SLOWLORIS_BLOCK 600
 
 static volatile sig_atomic_t request_deadline_active;
 static volatile sig_atomic_t request_deadline_expired;
 static volatile sig_atomic_t request_deadline_timed_out;
 static volatile sig_atomic_t request_deadline_seconds;
+static volatile sig_atomic_t request_deadline_fd = -1;
 static int request_deadline_body;
 static unsigned int request_previous_alarm;
 static off_t httpd_response_size = -1;
@@ -137,6 +143,7 @@ typedef struct conn_item {
 	int fd;
 	usockaddr usa;
 	time_t deadline;
+	FILE *fp;	/* TLS session awaiting its first request */
 } conn_item_t;
 
 typedef struct conn_list {
@@ -150,8 +157,18 @@ struct httpd_slow_source {
 	int active;
 };
 
+struct httpd_slowloris_source {
+	char address[INET6_ADDRSTRLEN];
+	int family;
+	unsigned int attempts;
+	unsigned long first_attempt;
+	unsigned long blocked_until;
+};
+
 static struct httpd_slow_source httpd_slow_sources[HTTPD_SLOW_SOURCE_LIMIT];
+static struct httpd_slowloris_source httpd_slowloris_sources[HTTPD_SLOWLORIS_SOURCE_LIMIT];
 static usockaddr request_peer;
+static int request_headers_complete;
 
 static int
 httpd_same_peer(const usockaddr *left, const usockaddr *right)
@@ -250,11 +267,121 @@ httpd_slow_source_block(const usockaddr *peer)
 	entry->active = 1;
 }
 
+static struct httpd_slowloris_source *
+httpd_slowloris_source_get(const usockaddr *peer, int create)
+{
+	char address[INET6_ADDRSTRLEN];
+	const void *peer_address;
+	int family = peer->sa.sa_family;
+	unsigned long now = (unsigned long)uptime();
+	struct httpd_slowloris_source *slot = NULL, *oldest = NULL;
+	int index;
+
+	if (family == AF_INET) {
+		peer_address = &peer->sa_in.sin_addr;
+	} else
+#ifdef RTCONFIG_IPV6
+	if (family == AF_INET6) {
+		const struct in6_addr *addr = &peer->sa_in6.sin6_addr;
+		peer_address = addr;
+		if (IN6_IS_ADDR_V4MAPPED(addr)) {
+			family = AF_INET;
+			peer_address = &addr->s6_addr[12];
+		}
+	} else
+#endif
+		return NULL;
+
+	if (!inet_ntop(family, peer_address, address, sizeof(address)))
+		return NULL;
+
+	for (index = 0; index < HTTPD_SLOWLORIS_SOURCE_LIMIT; ++index) {
+		struct httpd_slowloris_source *entry = &httpd_slowloris_sources[index];
+		if (entry->address[0] &&
+		    (now < entry->first_attempt ||
+		     (now >= entry->blocked_until &&
+		      now - entry->first_attempt >= HTTPD_SLOWLORIS_WINDOW)))
+			memset(entry, 0, sizeof(*entry));
+		if (entry->address[0] && entry->family == family &&
+		    !strcmp(entry->address, address))
+			return entry;
+		if (!entry->address[0]) {
+			if (!slot)
+				slot = entry;
+		} else if (now >= entry->blocked_until &&
+			   (!oldest || entry->first_attempt < oldest->first_attempt)) {
+			oldest = entry;
+		}
+	}
+	if (!create)
+		return NULL;
+	if (!slot)
+		slot = oldest;
+	if (!slot)
+		return NULL;
+	memset(slot, 0, sizeof(*slot));
+	strlcpy(slot->address, address, sizeof(slot->address));
+	slot->family = family;
+	slot->first_attempt = now;
+	return slot;
+}
+
+static int
+httpd_slowloris_loopback(const usockaddr *peer)
+{
+	if (peer->sa.sa_family == AF_INET)
+		return (ntohl(peer->sa_in.sin_addr.s_addr) >> 24) == 127;
+#ifdef RTCONFIG_IPV6
+	if (peer->sa.sa_family == AF_INET6) {
+		const struct in6_addr *addr = &peer->sa_in6.sin6_addr;
+		if (IN6_IS_ADDR_LOOPBACK(addr))
+			return 1;
+		return IN6_IS_ADDR_V4MAPPED(addr) && addr->s6_addr[12] == 127;
+	}
+#endif
+	return 0;
+}
+
+static int
+httpd_slowloris_blocked(const usockaddr *peer)
+{
+	struct httpd_slowloris_source *entry = httpd_slowloris_source_get(peer, 0);
+	unsigned long now = (unsigned long)uptime();
+
+	if (!entry || !entry->blocked_until)
+		return 0;
+	if (now < entry->blocked_until)
+		return 1;
+	entry->blocked_until = 0;
+	return 0;
+}
+
+static void
+httpd_slowloris_record_timeout(const usockaddr *peer)
+{
+	struct httpd_slowloris_source *entry;
+	unsigned long now = (unsigned long)uptime();
+
+	if (httpd_slowloris_loopback(peer))
+		return;
+	entry = httpd_slowloris_source_get(peer, 1);
+	if (!entry || (entry->blocked_until && now < entry->blocked_until))
+		return;
+	if (now < entry->first_attempt ||
+	    now - entry->first_attempt >= HTTPD_SLOWLORIS_WINDOW) {
+		entry->attempts = 0;
+		entry->first_attempt = now;
+	}
+	if (++entry->attempts >= HTTPD_SLOWLORIS_ATTEMPT_LIMIT)
+		entry->blocked_until = now + HTTPD_SLOWLORIS_BLOCK;
+}
+
 /* Globals. */
 static FILE *conn_fp;
 char host_name[64];
 char referer_host[64];
 static char *request_referer;
+static char *request_origin;
 char current_page_name[128];
 char user_agent[1024];
 char gen_token[32];
@@ -275,13 +402,13 @@ char HTTPD_LAST_LOGIN_TS_W[32] = {0};
 char CAPTCHA_FAIL_NUM[32] = {0};
 char HTTPD_LOCK_NUM[32] = {0};
 
-int httpd_create_tempfile(char *path, size_t path_size)
+int httpd_ensure_temp_dir(void)
 {
 	const char *directory = "/tmp/httpd";
 	struct stat st;
-	int created = 0, fd;
+	int created = 0;
 
-	if (!path || path_size == 0 || geteuid() != 0) {
+	if (geteuid() != 0) {
 		errno = EPERM;
 		return -1;
 	}
@@ -1040,7 +1167,8 @@ page_default_redirect(int fromapp_flag, char* url)
 	char inviteCode[256]={0};
 
 	if(fromapp_flag == 0){
-		snprintf(inviteCode, sizeof(inviteCode), "<script>top.location.href='/page_default.cgi?url=%s';</script>", url);
+		snprintf(inviteCode, sizeof(inviteCode), "<script>top.location.href='/page_default.cgi?url=%s';</script>",
+			httpd_login_redirect_page_valid(url) ? url : indexpage);
 	}
 	send_page( 200, "OK", (char*) 0, inviteCode, fromapp_flag);
 }
@@ -1286,9 +1414,73 @@ send_headers( int status, char* title, char* extra_header, char* mime_type, int 
 
 extern asus_token_t *head, *curr;
 
+static int
+httpd_read_random(unsigned char *buffer, size_t length)
+{
+	int fd;
+	size_t offset = 0;
+	ssize_t count;
+
+	fd = open("/dev/urandom", O_RDONLY);
+	if (fd < 0)
+		return -1;
+	while (offset < length) {
+		count = read(fd, buffer + offset, length - offset);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0) {
+			close(fd);
+			return -1;
+		}
+		offset += count;
+	}
+	if (close(fd) < 0)
+		return -1;
+	return 0;
+}
+
+int
+httpd_gen_asus_token_cookie(char *token, size_t token_size,
+		char *cookie, size_t cookie_size)
+{
+	static const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+	unsigned char random_bytes[31];
+	const char *name = "asus_token", *secure = "";
+	size_t index;
+	int written;
+
+	if (!token || token_size < 32 || !cookie || cookie_size == 0)
+		return -1;
+	if (httpd_read_random(random_bytes, sizeof(random_bytes)) != 0) {
+		memset(random_bytes, 0, sizeof(random_bytes));
+		token[0] = '\0';
+		cookie[0] = '\0';
+		return -1;
+	}
+	for (index = 0; index < sizeof(random_bytes); ++index)
+		token[index] = charset[random_bytes[index] % (sizeof(charset) - 1)];
+	token[sizeof(random_bytes)] = '\0';
+#ifdef RTCONFIG_HTTPS
+	if (do_ssl) {
+		name = "asus_s_token";
+		secure = " Secure;";
+	}
+#endif
+	written = snprintf(cookie, cookie_size, "%s=%s; HttpOnly;%s", name, token, secure);
+	memset(random_bytes, 0, sizeof(random_bytes));
+	if (written < 0 || (size_t)written >= cookie_size) {
+		token[0] = '\0';
+		cookie[0] = '\0';
+		return -1;
+	}
+	add_asus_token(token);
+	return 0;
+}
+
 static struct browser_session {
 	char token[33];
 	char referer_host[64];
+	uaddr peer;
 	unsigned long created;
 	unsigned long active;
 	int authenticated;
@@ -1381,6 +1573,7 @@ browser_session_register(const char *token, int fromapp, int authenticated)
 		browser_session_remove(slot);
 	strlcpy(slot->token, token, sizeof(slot->token));
 	strlcpy(slot->referer_host, referer_host, sizeof(slot->referer_host));
+	slot->peer = login_uip_tmp;
 	slot->created = slot->active = uptime();
 	slot->authenticated = authenticated;
 }
@@ -1432,10 +1625,14 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
 	time_t now;
 	char timebuf[100];
 	char asus_token[32]={0}, token_cookie[128] = {0};
+	int token_generated;
 
 	httpd_response_deadline_start();
-	gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie));
-	browser_session_register(asus_token, fromapp, 0);
+	token_generated = httpd_gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie)) == 0;
+	if (token_generated)
+		browser_session_register(asus_token, fromapp, 0);
+	else
+		logmessage("httpd", "Unable to generate session token");
 
     (void) fprintf( conn_fp, "%s %d %s\r\n", PROTOCOL, status, title );
     (void) fprintf( conn_fp, "Server: %s\r\n", SERVER_NAME );
@@ -1454,7 +1651,8 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
     if ( mime_type != (char*) 0 )
 	(void) fprintf( conn_fp, "Content-Type: %s\r\n", mime_type );
 
-	(void) fprintf( conn_fp, "Set-Cookie: %s; SameSite=Strict\r\n", token_cookie);
+	if (token_generated)
+		(void) fprintf( conn_fp, "Set-Cookie: %s; SameSite=Strict\r\n", token_cookie);
 
     (void) fprintf( conn_fp, "Connection: close\r\n" );
     (void) fprintf( conn_fp, "\r\n" );
@@ -1794,12 +1992,23 @@ void do_file(char *path, FILE *stream)
 	FILE *fp;
 	char buf[1024], tmp_path[256];
 	char *_path = mod_url_path(path, tmp_path, sizeof(tmp_path));
-	int nr;
+	struct stat st;
+	int fd, nr;
 
-	if ((fp = fopen(_path, "r")) != NULL) {
-		while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0)
-			do_fwrite(buf, nr, stream);
-		fclose(fp);
+	if (_path[0] == '/')
+		fd = open(_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	else
+		fd = httpd_open_webroot_file(_path);
+	if (fd >= 0) {
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (fp = fdopen(fd, "r")) != NULL) {
+			while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
+				if (do_fwrite(buf, nr, stream) < 0)
+					break;
+			}
+			fclose(fp);
+		} else
+			close(fd);
 	}
 
 	if (_path != path && _path != tmp_path)
@@ -1897,7 +2106,7 @@ int max_lock_time = MAX_LOGIN_BLOCK_TIME;
 static const char *httpd_parse_csrf_token(const char *cookies);
 
 int
-httpd_check_apply_origin(void)
+httpd_check_request_origin(void)
 {
 	char normalized_origin[256];
 	char saved_referer_host[sizeof(referer_host)];
@@ -1985,6 +2194,20 @@ httpd_check_csrf_token(const char *token)
 	return token && *expected && strlen(token) == strlen(expected) && !strcmp(token, expected);
 }
 
+static int
+browser_session_peer_allowed(const char *cookies)
+{
+	struct browser_session *session;
+	uaddr peer = login_uip_tmp;
+
+	session = browser_session_find(httpd_parse_csrf_token(cookies));
+	if (!session || !session->authenticated)
+		return 1;
+	if (uaddr_is_unspecified(&session->peer) || uaddr_is_unspecified(&peer))
+		return 0;
+	return uaddr_is_equal(&session->peer, &peer);
+}
+
 static void
 browser_session_forget(const char *cookies)
 {
@@ -2053,6 +2276,8 @@ handle_request(void)
 
 	/* Initialize the request variables. */
 	request_referer = NULL;
+	request_origin = NULL;
+	cookies_buf[0] = '\0';
 	auth_result = 1;
 	url_do_auth = 0;
 	authorization = boundary = cookies = referer = useragent = NULL;
@@ -2088,6 +2313,7 @@ handle_request(void)
 	{
 		//_dprintf("handle_request:cur = %s\n",cur);
 		if ( *cur == '\0' || strcmp( cur, "\n" ) == 0 || strcmp( cur, "\r\n" ) == 0 ) {
+			request_headers_complete = 1;
 			break;
 		}
 #ifdef TRANSLATE_ON_FLY
@@ -2280,8 +2506,6 @@ handle_request(void)
 	if (httpd_request_deadline_stop())
 		return;
 
-	slowloris_check();
-
 	if (!host_seen) {
 		send_error(400, "Bad Request", NULL, "Host header required.");
 		return;
@@ -2380,6 +2604,7 @@ handle_request(void)
 		strlcpy(user_agent, "", sizeof(user_agent));
 
 	fromapp = check_user_agent(useragent);
+	browser_session_expire();
 
 	if(!strcmp(url, APPGETCGI))
 		json_support = 1;
@@ -2437,7 +2662,8 @@ handle_request(void)
 	x_Setting = nvram_get_int("x_Setting");
 
 	if (!x_Setting &&
-	    !match("QIS_default.cgi|page_default.cgi|QIS_*.htm|QIS_*.asp|qis/*.htm|qis/*.asp|**.js|**.css|**.png|**.gif|**.jpg|**.ico", url) &&
+	    !match("QIS_default.cgi|page_default.cgi|**.js|**.css|**.png|**.gif|**.jpg|**.ico", url) &&
+	    !(match("QIS_*.htm|QIS_*.asp|qis/*.htm|qis/*.asp", url) && check_if_file_exist(url)) &&
 	    !httpd_setup_origin_allowed()) {
 		send_error(403, "Forbidden", NULL, "Setup request origin required.");
 		return;
@@ -2488,6 +2714,10 @@ handle_request(void)
 				else if((mime_exception&MIME_EXCEPTION_NOAUTH_ALL)) {
 				}
 				else {
+					if (!browser_session_peer_allowed(cookies)) {
+						send_login_page(fromapp, NOLOGIN, url, file, auth_check_dt, add_try);
+						return;
+					}
 					auth_result = auth_check(url, file, cookies, fromapp, &add_try);
 					if (auth_result != 0)
 					{
@@ -2555,7 +2785,7 @@ handle_request(void)
 // 2007.11 James. for QISxxx.htm pages }
 			if (handler->input) {
 				if (cl > 0)
-					httpd_request_deadline_start(httpd_request_body_timeout(cl), 1);
+					httpd_request_deadline_start(httpd_request_body_timeout(cl), 1, fileno(conn_fp));
 				handler->input(file, conn_fp, cl, boundary);
 				if (cl > 0 && httpd_request_deadline_stop())
 					return;
@@ -3368,6 +3598,8 @@ void check_alive()
 {
 	if (request_deadline_active) {
 		request_deadline_expired = 1;
+		if (request_deadline_fd >= 0)
+			shutdown(request_deadline_fd, SHUT_RDWR);
 		alarm(20);
 		return;
 	}
@@ -3400,12 +3632,13 @@ void check_alive()
 }
 
 static void
-httpd_request_deadline_start(unsigned int timeout, int body_phase)
+httpd_request_deadline_start(unsigned int timeout, int body_phase, int fd)
 {
 	request_deadline_expired = 0;
 	request_deadline_timed_out = 0;
 	request_deadline_seconds = timeout;
 	request_deadline_body = body_phase;
+	request_deadline_fd = fd;
 	if (!body_phase)
 		request_headers_complete = 0;
 	request_previous_alarm = alarm(timeout);
@@ -3422,6 +3655,7 @@ httpd_request_deadline_stop(void)
 		return request_deadline_timed_out;
 
 	request_deadline_active = 0;
+	request_deadline_fd = -1;
 	expired = request_deadline_expired;
 	request_deadline_timed_out = expired;
 	if (expired) {
@@ -3641,7 +3875,6 @@ reload_cert:
 
 		/* record alive flag */
 		if(check_alive_flag == 1){
-			clean_ban_ip_timeout();
 			alarm_tv.tv_sec = uptime();
 			check_alive_flag = 0;
 		}
@@ -3714,7 +3947,8 @@ reload_cert:
 				free(item);
 				continue;
 			}
-			if (httpd_slow_source_blocked(&item->usa)) {
+			if (httpd_slow_source_blocked(&item->usa) ||
+			    httpd_slowloris_blocked(&item->usa)) {
 				shutdown(item->fd, SHUT_RDWR);
 				close(item->fd);
 				free(item);
@@ -3737,6 +3971,7 @@ reload_cert:
 			/* Set the KEEPALIVE option to cull dead connections */
 			setsockopt(item->fd, SOL_SOCKET, SO_KEEPALIVE, &int_1, sizeof(int_1));
 			item->deadline = tv.tv_sec + MAX_CONN_TIMEOUT;
+			item->fp = NULL;
 
 			/* Add to active connections */
 			FD_SET(item->fd, &active_rfds);
@@ -3770,16 +4005,31 @@ reload_cert:
 			/* Process request if any */
 			if (FD_ISSET(item->fd, &rfds)) {
 				request_peer = item->usa;
-				httpd_request_deadline_start(HTTPD_REQUEST_TIMEOUT, 0);
+				httpd_request_deadline_start(HTTPD_REQUEST_TIMEOUT, 0, item->fd);
 				request_deadline_started = 1;
 #ifdef RTCONFIG_HTTPS
-				if (do_ssl) {
-					ssl_stream_fd = item->fd;
-					if (!(conn_fp = ssl_server_fopen(item->fd))) {
+				if (do_ssl && !item->fp) {
+					/* Only do the TLS handshake for now, then wait for the
+					 * request through select() like plain HTTP does, so idle
+					 * (e.g. preconnected) sessions don't stall other clients */
+					if (!(item->fp = ssl_server_fopen(item->fd))) {
 						HTTPD_DBG("fdopen(ssl): skip\n");
 						perror("fdopen(ssl)");
 						goto reset;
 					}
+					item->deadline = uptime() + MAX_CONN_TIMEOUT;
+
+					/* Back to active connections, skipping it for this pass */
+					FD_CLR(item->fd, &rfds);
+					FD_SET(item->fd, &active_rfds);
+					TAILQ_INSERT_TAIL(&pool.head, item, entry);
+					pool.count++;
+					continue;
+				}
+				if (do_ssl) {
+					ssl_stream_fd = item->fd;
+					conn_fp = item->fp;
+					item->fp = NULL;
 				} else
 #endif
 				if (!(conn_fp = fdopen(item->fd, "r+"))) {
@@ -3791,10 +4041,7 @@ reload_cert:
 				if (!request_deadline_expired) {
 					http_login_cache(&item->usa);
 
-					if(filter_ban_ip())
-					{
-						handle_request();
-					}
+					handle_request();
 				}
 				fflush(conn_fp);
 				request_timed_out = httpd_request_deadline_stop();
@@ -3827,6 +4074,12 @@ reload_cert:
 			/* Close timed out and/or still alive */
 			if (item->fd >= 0) {
 				shutdown(item->fd, SHUT_RDWR);
+#ifdef RTCONFIG_HTTPS
+				/* Idle TLS session: shut down first so no close_notify
+				 * gets sent, letting the client see it as closed */
+				if (item->fp)
+					fclose(item->fp);
+#endif
 				close(item->fd);
 			}
 

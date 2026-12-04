@@ -53,6 +53,7 @@
 
 #define IPV6_CLIENT_LIST        "/tmp/httpd/ipv6_client_list"
 
+extern int httpd_ensure_temp_dir(void);
 extern int httpd_create_tempfile(char *path, size_t path_size);
 
 /* Generic MIME type handler */
@@ -80,8 +81,8 @@ struct useful_redirect_list {
 };
 
 extern struct useful_redirect_list useful_redirect_lists[];
-
-#ifdef RTCONFIG_AMAS
+/* AMAS dirty fix */
+#if 1//def RTCONFIG_AMAS
 struct AiMesh_whitelist {
 	char *pattern;
 	char *mime_type;
@@ -611,9 +612,6 @@ extern void switch_ledg(int action);
 #endif
 extern int get_external_ip(void);
 extern int get_rtinfo();
-extern void clean_ban_ip_timeout();
-extern int filter_ban_ip();
-extern void slowloris_check();
 extern void slow_post_read_check();
 extern int check_chpass_auth(char *cur_username, char *cur_passwd);
 extern void reg_default_final_token();
@@ -629,8 +627,11 @@ extern int httpd_login_attempt_admit(unsigned int *retry_after);
 extern void httpd_login_notify(const char *address);
 extern void httpd_login_reset(void);
 extern char *wl_nband_to_wlx(char *nv_name, char *wl_name, size_t len);
-extern int gen_asus_token_cookie(char *asus_token, int asus_token_len, char *token_cookie, int cookie_len);
+extern int httpd_gen_asus_token_cookie(char *token, size_t token_size, char *cookie, size_t cookie_size);
 extern void browser_session_register(const char *token, int fromapp, int authenticated);
 extern void check_lock_state();
 extern void gen_random_string_v2(char *out, size_t len);
+#ifdef RTCONFIG_FRR
+#include "frr_web.h"
+#endif
 #endif /* _httpd_h_ */

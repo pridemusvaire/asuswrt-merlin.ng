@@ -107,9 +107,9 @@ AR=@AR@
 RANLIB=@RANLIB@
 STRIP=@STRIP@
 INSTALL=@INSTALL@
-CPPFLAGS+=@CPPFLAGS@ -I. -I$(srcdir)
+CPPFLAGS+=@CPPFLAGS@ -I. -I$(srcdir) -I.. -I../shared -I../../../src-rt-7.14.114.x/src/include
 CFLAGS+=@CFLAGS@
-LIBS+=@LIBS@
+LIBS+=@LIBS@ -L../shared -lshared -L../../../src-rt-7.14.114.x/src/router/nvram_arm -lnvram
 LDFLAGS=@LDFLAGS@
 
 EXEEXT=@EXEEXT@

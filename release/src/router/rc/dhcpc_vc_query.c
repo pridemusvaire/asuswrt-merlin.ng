@@ -62,8 +62,8 @@ static struct json_object *nmp_vc_load(int *reset)
 		return json_object_new_object();
 	}
 
-	root = json_object_from_fd(fd);
 	close(fd);
+	root = json_object_from_file(NMP_VC_JSON_FILE);
 	if (!root || json_object_get_type(root) != json_type_object) {
 		if (root)
 			json_object_put(root);
@@ -121,20 +121,18 @@ static struct json_object *nmp_vc_new_entry(const char *mac, const char *vendor_
 		return NULL;
 
 	value = json_object_new_string(mac);
-	if (!value || json_object_object_add(entry, "mac", value) < 0) {
-		if (value)
-			json_object_put(value);
+	if (!value) {
 		json_object_put(entry);
 		return NULL;
 	}
+	json_object_object_add(entry, "mac", value);
 
 	value = json_object_new_string(vendor_class);
-	if (!value || json_object_object_add(entry, "vendorclass", value) < 0) {
-		if (value)
-			json_object_put(value);
+	if (!value) {
 		json_object_put(entry);
 		return NULL;
 	}
+	json_object_object_add(entry, "vendorclass", value);
 	return entry;
 }
 
@@ -202,10 +200,7 @@ int nmp_get_vendorclass(int argc, char **argv)
 			goto maybe_save;
 
 		json_object_object_del(root, mac);
-		if (json_object_object_add(root, mac, entry) < 0) {
-			json_object_put(entry);
-			goto maybe_save;
-		}
+		json_object_object_add(root, mac, entry);
 		changed = 1;
 
 	}

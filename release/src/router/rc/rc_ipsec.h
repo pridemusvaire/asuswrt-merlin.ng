@@ -75,6 +75,7 @@ typedef enum vpn_type_s{
     VPN_TYPE_NET_NET_CLI,
     VPN_TYPE_NET_NET_PEER,
     VPN_TYPE_HOST_NET,
+    VPN_TYPE_HOST_NET_CLI, // Roadwarrior Initiator
 }vpn_type_t;
 
 typedef enum flag_type_s{

@@ -1436,6 +1436,28 @@ void rc_ipsec_conf_default_init()
 	fclose(fp);
 }
 
+static FILE *ipsec_config_open(const char *path, int append)
+{
+	struct stat st;
+	FILE *stream;
+	int descriptor;
+
+	descriptor = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+			  (append ? O_APPEND : 0), 0600);
+	if (descriptor < 0)
+		return NULL;
+	if (fstat(descriptor, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+	    fchmod(descriptor, 0600) < 0 || fchown(descriptor, 0, 0) < 0 ||
+	    (!append && ftruncate(descriptor, 0) < 0)) {
+		close(descriptor);
+		return NULL;
+	}
+	stream = fdopen(descriptor, append ? "a" : "w");
+	if (!stream)
+		close(descriptor);
+	return stream;
+}
+
 void rc_ipsec_psk_xauth_rw_init()
 {
 	FILE *fp;

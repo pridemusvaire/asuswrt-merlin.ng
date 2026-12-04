@@ -1449,20 +1449,28 @@ void setup_passwd(void)
 	create_passwd();
 }
 
-static char *make_salt(char *buf, size_t size)
+static char *make_salt(char *scheme_id, char *buf, size_t size)
 {
-	unsigned char tmp[6];
-	char *p;
-	int n;
+	unsigned char tmp[12];
+	char *p = NULL;
+	int n = 0, tmp_len = 0;
 
 	if (buf == NULL)
 		return NULL;
 
-	n = strlcpy(buf, "$1$", size);
+	if (!strcmp(scheme_id, "1")) {
+		n = strlcpy(buf, "$1$", size);
+		tmp_len = 6;
+	} else if (!strcmp(scheme_id, "5")) {
+		n = strlcpy(buf, "$5$", size);
+		tmp_len = 12;
+	} else
+		return buf;
+
 	n = (size - n - 1) / 4 * 3;
 	if (n > 0) {
-		if (n > sizeof(tmp))
-			n = sizeof(tmp);
+		if (n > tmp_len)
+			n = tmp_len;
 		f_read("/dev/urandom", tmp, n);
 		n = base64_encode(tmp, buf + 3, n);
 		buf[3 + n] = '\0';
@@ -1641,10 +1649,10 @@ void create_passwd(void)
 	/* /etc/shadow */
 	if ((fp = fopen("/etc/shadow", "w")) != NULL) {
 		fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n",
-			http_user, crypt(http_passwd, make_salt(salt, sizeof(salt))));
+			http_user, crypt(http_passwd, make_salt("1", salt, sizeof(salt))));
 		if (*shell_user && *shell_passwd) {
 			fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n",
-				shell_user, crypt(shell_passwd, make_salt(salt, sizeof(salt))));
+				shell_user, crypt(shell_passwd, make_salt("1", salt, sizeof(salt))));
 		}
 #ifdef RTCONFIG_SAMBASRV	//!!TB
 		fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n", smbd_user, "*");
@@ -19293,6 +19301,7 @@ start_write_smb_conf();
 		if(action & RC_SERVICE_STOP) stop_quagga();
 		if(action & RC_SERVICE_START) start_quagga();
 	}
+#ifdef RTCONFIG_FRR
 	else if (strcmp(script, "start_frr") == 0)
 	{
 		start_frr();
@@ -19301,6 +19310,7 @@ start_write_smb_conf();
 	{
 		stop_frr();
 	}
+#endif
 #endif
 #ifdef RTCONFIG_CAPTIVE_PORTAL
 	else if (strcmp(script, "uam_srv") == 0)

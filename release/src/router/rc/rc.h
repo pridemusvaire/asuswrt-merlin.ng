@@ -15,6 +15,14 @@
 #ifndef __RC_H__
 #define __RC_H__
 
+/* The 2011 uclibc toolchain predates these; the hardened rc code needs them. */
+#ifndef O_DIRECTORY
+#define O_DIRECTORY	00200000
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW	00400000
+#endif
+
 #define _GNU_SOURCE
 
 #include <rtconfig.h>

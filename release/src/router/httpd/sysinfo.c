@@ -108,12 +108,48 @@ void GetPhyStatus_rtk(int *states);
 #define SI_WL_QUERY_AUTHE 2
 #define SI_WL_QUERY_AUTHO 3
 
+static int websWriteJsonString(webs_t wp, const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+	int ret = websWrite(wp, "\"");
+
+	for (; *p; p++) {
+		if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+			ret += websWrite(wp, p[2] == 0xa8 ? "\\u2028" : "\\u2029");
+			p += 2;
+			continue;
+		}
+
+		switch (*p) {
+		case '"': ret += websWrite(wp, "\\\""); break;
+		case '\\': ret += websWrite(wp, "\\\\"); break;
+		case '/': ret += websWrite(wp, "\\/"); break;
+		case '<': ret += websWrite(wp, "\\u003c"); break;
+		case '>': ret += websWrite(wp, "\\u003e"); break;
+		case '&': ret += websWrite(wp, "\\u0026"); break;
+		case '\b': ret += websWrite(wp, "\\b"); break;
+		case '\f': ret += websWrite(wp, "\\f"); break;
+		case '\n': ret += websWrite(wp, "\\n"); break;
+		case '\r': ret += websWrite(wp, "\\r"); break;
+		case '\t': ret += websWrite(wp, "\\t"); break;
+		default:
+			if (*p < 0x20)
+				ret += websWrite(wp, "\\u%04x", *p);
+			else
+				ret += websWrite(wp, "%c", *p);
+		}
+	}
+
+	return ret + websWrite(wp, "\"");
+}
+
 
 int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 {
 	char *type;
 	char result[2048];
 	int retval = 0;
+	int json_result = 0;
 	struct sysinfo sys;
 	char *tmp;
 
@@ -340,15 +376,17 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 				fclose(fp);
 			}
 		} else if(strcmp(type,"conn.active") == 0) {
-			char buf[256];
+			char buf[256], proto[20];
 			FILE* fp;
 			unsigned int established = 0;
 
 			fp = fopen("/proc/net/nf_conntrack", "r");
 			if (fp) {
 				while (fgets(buf, sizeof(buf), fp) != NULL) {
-				if (strstr(buf,"ESTABLISHED") || ((strstr(buf,"udp")) && (strstr(buf,"ASSURED"))))
-					established++;
+					strlcpy(proto, buf, sizeof(proto));
+					if ((strstr(proto, "tcp") && strstr(buf, "ESTABLISHED")) ||
+					    (strstr(proto, "udp") && strstr(buf, "ASSURED")))
+						established++;
 				}
 				fclose(fp);
 			}
@@ -470,7 +508,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 						nvram_set(buf, "no Internet traffic");
 					} else if (!strlen(nvram_safe_get(buf))) {
 						sprintf(buf, "%d", instance);
-						eval("/usr/sbin/gettunnelip.sh", buf);
+						eval("/usr/sbin/gettunnelip.sh", buf, "openvpn", (nvram_get_int("vpn_stun") ? "stun" :"http"));
 					}
 				}
 				close(fd);
@@ -479,6 +517,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 		} else if(strncmp(type,"vpnstatus",9) == 0 ) {
 			int num = 0;
 			char service[10], buf[256];
+			json_result = 1;
 
 			sscanf(type,"vpnstatus.%9[^.].%d", service, &num);
 
@@ -505,6 +544,34 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 					}
 				}
 			}
+		} else if(strncmp(type,"openconnect_status",18) == 0 ) {
+#ifdef RTCONFIG_OPENCONNECT
+			int num = 0;
+			char buf[256];
+
+			sscanf(type,"openconnect_status.%d", &num);
+
+			if (num > 0 && num <= 2)
+			{
+				snprintf(buf, sizeof(buf), "openconnect_client%d", num);
+				if (pidof(buf) > 0) {
+					// Return status information from NVRAM
+					char state_var[64], errno_var[64], server_var[64], protocol_var[64];
+					snprintf(state_var, sizeof(state_var), "openconnect_client%d_state", num);
+					snprintf(errno_var, sizeof(errno_var), "openconnect_client%d_errno", num);
+					snprintf(server_var, sizeof(server_var), "openconnect_client%d_server", num);
+					snprintf(protocol_var, sizeof(protocol_var), "openconnect_client%d_protocol", num);
+					
+					snprintf(result, sizeof(result), "state=%s>errno=%s>server=%s>protocol=%s",
+						nvram_safe_get(state_var),
+						nvram_safe_get(errno_var),
+						nvram_safe_get(server_var),
+						nvram_safe_get(protocol_var));
+				} else {
+					strcpy(result, "stopped");
+				}
+			}
+#endif
 		} else if(strcmp(type,"ethernet.rtk") == 0 ) {
 #ifdef RTCONFIG_EXT_RTL8365MB
 			int states[4];
@@ -600,7 +667,10 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 
 	}
 
-	retval += websWrite(wp, result);
+	if (json_result)
+		retval += websWriteJsonString(wp, result);
+	else
+		retval += websWrite(wp, "%s", result);
 	return retval;
 }
 
