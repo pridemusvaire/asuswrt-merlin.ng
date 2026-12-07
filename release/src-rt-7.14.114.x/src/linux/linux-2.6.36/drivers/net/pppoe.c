@@ -67,6 +67,7 @@
 #include <linux/net.h>
 #include <linux/inetdevice.h>
 #include <linux/etherdevice.h>
+#include <linux/capability.h>
 #include <linux/skbuff.h>
 #include <linux/init.h>
 #include <linux/if_ether.h>
@@ -323,8 +324,7 @@ static void pppoe_flush_dev(struct net_device *dev)
 			write_unlock_bh(&pn->hash_lock);
 			lock_sock(sk);
 
-			if (po->pppoe_dev == dev &&
-			    sk->sk_state & (PPPOX_CONNECTED | PPPOX_BOUND)) {
+			if (po->pppoe_dev == dev) {
 				pppox_unbind_sock(sk);
 				sk->sk_state = PPPOX_ZOMBIE;
 				sk->sk_state_change(sk);
@@ -405,6 +405,7 @@ static int pppoe_rcv_core(struct sock *sk, struct sk_buff *skb)
 
 		if (!__pppoe_xmit(sk_pppox(relay_po), skb))
 			goto abort_put;
+		sock_put(sk_pppox(relay_po));
 	} else {
 		if (sock_queue_rcv_skb(sk, skb))
 			goto abort_kfree;
@@ -597,7 +598,7 @@ static int pppoe_release(struct socket *sock)
 
 	po = pppox_sk(sk);
 
-	if (sk->sk_state & (PPPOX_CONNECTED | PPPOX_BOUND)) {
+	if (po->pppoe_dev) {
 		dev_put(po->pppoe_dev);
 		po->pppoe_dev = NULL;
 	}
@@ -637,6 +638,12 @@ static int pppoe_connect(struct socket *sock, struct sockaddr *uservaddr,
 	struct pppoe_net *pn;
 	struct net *net = NULL;
 	int error;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+
+	if (sockaddr_len != sizeof(struct sockaddr_pppox))
+		return -EINVAL;
 
 	lock_sock(sk);
 
@@ -798,6 +805,10 @@ static int pppoe_ioctl(struct socket *sock, unsigned int cmd,
 	{
 		struct pppox_sock *relay_po;
 
+		err = -EPERM;
+		if (!capable(CAP_NET_ADMIN))
+			break;
+
 		err = -EBUSY;
 		if (sk->sk_state & (PPPOX_BOUND | PPPOX_ZOMBIE | PPPOX_DEAD))
 			break;
@@ -824,6 +835,11 @@ static int pppoe_ioctl(struct socket *sock, unsigned int cmd,
 		relay_po = get_item_by_addr(sock_net(sk), &po->pppoe_relay);
 		if (!relay_po)
 			break;
+		if (relay_po == po) {
+			sock_put(sk_pppox(relay_po));
+			err = -EINVAL;
+			break;
+		}
 
 		sock_put(sk_pppox(relay_po));
 		sk->sk_state |= PPPOX_RELAY;
@@ -961,28 +977,6 @@ static int __pppoe_xmit(struct sock *sk, struct sk_buff *skb)
 
 	skb->protocol = cpu_to_be16(ETH_P_PPP_SES);
 	skb->dev = dev;
-
-#if defined(HNDCTF) && defined(CTF_PPPOE)
-	/* Need to populate the ipct members with pppoe sid and real tx interface */
-	if (CTF_ENAB(kcih) && (skb->ctf_pppoe_cb[0] == 2)) {
-		ctf_ipc_t *ipc;
-		ipc = (ctf_ipc_t *)(*(uint32 *)&skb->ctf_pppoe_cb[4]);
-		if (ipc != NULL) {
-			if (dev->priv_flags & IFF_802_1Q_VLAN) {
-				ipc->txif = (void *)vlan_dev_real_dev(dev);
-				ipc->vid = vlan_dev_vlan_id(dev);
-				ipc->action |= ((vlan_dev_vlan_flags(dev) & 1) ?
-						    CTF_ACTION_TAG : CTF_ACTION_UNTAG);
-			} else {
-				ipc->txif = dev;
-				ipc->action |= CTF_ACTION_UNTAG;
-			}
-			ipc->pppoe_sid = ph->sid;
-			memcpy(ipc->dhost.octet, po->pppoe_pa.remote, ETH_ALEN);
-			memcpy(ipc->shost.octet, dev->dev_addr, ETH_ALEN);
-		}
-	}
-#endif /* HNDCTF && CTF_PPPOE */
 
 	dev_hard_header(skb, dev, ETH_P_PPP_SES,
 			po->pppoe_pa.remote, NULL, data_len);

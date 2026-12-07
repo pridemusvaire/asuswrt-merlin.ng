@@ -61,6 +61,9 @@ struct ip_tunnel_6rd {
 	__be32			relay_prefix;
 	__u16			prefixlen;
 	__u16			relay_prefixlen;
+#ifndef __GENKSYMS__ /* security backport: appended at the end and hidden from modversions, so binary-only modules see an unchanged layout */
+	__be32			br_addr;
+#endif
 };
 
 enum {

@@ -33,7 +33,8 @@
 #include <linux/errqueue.h>
 #include <asm/uaccess.h>
 
-int ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+static int __ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr,
+				 int addr_len)
 {
 	struct sockaddr_in6	*usin = (struct sockaddr_in6 *) uaddr;
 	struct inet_sock      	*inet = inet_sk(sk);
@@ -43,13 +44,14 @@ int ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
 	struct flowi		fl;
 	struct ip6_flowlabel	*flowlabel = NULL;
 	struct ipv6_txoptions   *opt;
+	struct ipv6_txoptions   *opt_to_free = NULL;
 	int			addr_type;
 	int			err;
 
 	if (usin->sin6_family == AF_INET) {
 		if (__ipv6_only_sock(sk))
 			return -EAFNOSUPPORT;
-		err = ip4_datagram_connect(sk, uaddr, addr_len);
+		err = __ip4_datagram_connect(sk, uaddr, addr_len);
 		goto ipv4_connected;
 	}
 
@@ -92,7 +94,7 @@ int ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
 		sin.sin_addr.s_addr = daddr->s6_addr32[3];
 		sin.sin_port = usin->sin6_port;
 
-		err = ip4_datagram_connect(sk,
+		err = __ip4_datagram_connect(sk,
 					   (struct sockaddr*) &sin,
 					   sizeof(sin));
 
@@ -159,7 +161,19 @@ ipv4_connected:
 
 	security_sk_classify_flow(sk, &fl);
 
-	opt = flowlabel ? flowlabel->opt : np->opt;
+	if (flowlabel) {
+		opt = flowlabel->opt;
+	} else {
+		opt = np->opt;
+		if (opt) {
+			opt = ipv6_dup_options(sk, opt);
+			if (!opt) {
+				err = -ENOBUFS;
+				goto out;
+			}
+			opt_to_free = opt;
+		}
+	}
 	final_p = fl6_update_dst(&fl, opt, &final);
 
 	err = ip6_dst_lookup(sk, &dst, &fl);
@@ -200,6 +214,18 @@ ipv4_connected:
 	sk->sk_state = TCP_ESTABLISHED;
 out:
 	fl6_sock_release(flowlabel);
+	if (opt_to_free)
+		sock_kfree_s(sk, opt_to_free, opt_to_free->tot_len);
+	return err;
+}
+
+int ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+{
+	int err;
+
+	lock_sock(sk);
+	err = __ip6_datagram_connect(sk, uaddr, addr_len);
+	release_sock(sk);
 	return err;
 }
 
@@ -372,6 +398,7 @@ int ipv6_recv_error(struct sock *sk, struct msghdr *msg, int len)
 		}
 	}
 
+	memset(&errhdr, 0, sizeof(errhdr));
 	memcpy(&errhdr.ee, &serr->ee, sizeof(struct sock_extended_err));
 	sin = &errhdr.offender;
 	sin->sin6_family = AF_UNSPEC;

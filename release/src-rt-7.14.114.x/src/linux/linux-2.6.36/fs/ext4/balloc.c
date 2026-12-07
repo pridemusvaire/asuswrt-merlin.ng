@@ -89,6 +89,10 @@ unsigned ext4_init_block_bitmap(struct super_block *sb, struct buffer_head *bh,
 	int bit, bit_max;
 	ext4_group_t ngroups = ext4_get_groups_count(sb);
 	unsigned free_blocks, group_blocks;
+	unsigned int table_bit;
+	unsigned int bitmap_bits = sb->s_blocksize * 8;
+	ext4_fsblk_t start, tmp;
+	int flex_bg = 0;
 	struct ext4_sb_info *sbi = EXT4_SB(sb);
 
 	if (bh) {
@@ -135,20 +139,39 @@ unsigned ext4_init_block_bitmap(struct super_block *sb, struct buffer_head *bh,
 		group_blocks = EXT4_BLOCKS_PER_GROUP(sb);
 	}
 
+	if (bit_max < 0 || bit_max >= bitmap_bits || bit_max >= group_blocks)
+		goto bitmap_corrupt;
+
+	start = ext4_group_first_block_no(sb, block_group);
+	if (EXT4_HAS_INCOMPAT_FEATURE(sb, EXT4_FEATURE_INCOMPAT_FLEX_BG))
+		flex_bg = 1;
+
+	tmp = ext4_block_bitmap(sb, gdp);
+	if (!flex_bg || ext4_block_in_group(sb, tmp, block_group))
+		if (tmp < start || tmp - start >= group_blocks ||
+		    tmp - start >= bitmap_bits)
+			goto bitmap_corrupt;
+
+	tmp = ext4_inode_bitmap(sb, gdp);
+	if (!flex_bg || ext4_block_in_group(sb, tmp, block_group))
+		if (tmp < start || tmp - start >= group_blocks ||
+		    tmp - start >= bitmap_bits)
+			goto bitmap_corrupt;
+
+	tmp = ext4_inode_table(sb, gdp);
+	for (table_bit = 0; table_bit < sbi->s_itb_per_group;
+	     table_bit++, tmp++) {
+		if ((!flex_bg || ext4_block_in_group(sb, tmp, block_group)) &&
+		    (tmp < start || tmp - start >= group_blocks ||
+		     tmp - start >= bitmap_bits))
+			goto bitmap_corrupt;
+	}
+
 	free_blocks = group_blocks - bit_max;
 
 	if (bh) {
-		ext4_fsblk_t start, tmp;
-		int flex_bg = 0;
-
 		for (bit = 0; bit < bit_max; bit++)
 			ext4_set_bit(bit, bh->b_data);
-
-		start = ext4_group_first_block_no(sb, block_group);
-
-		if (EXT4_HAS_INCOMPAT_FEATURE(sb,
-					      EXT4_FEATURE_INCOMPAT_FLEX_BG))
-			flex_bg = 1;
 
 		/* Set bits for block and inode bitmaps, and inode table */
 		tmp = ext4_block_bitmap(sb, gdp);
@@ -174,6 +197,13 @@ unsigned ext4_init_block_bitmap(struct super_block *sb, struct buffer_head *bh,
 		mark_bitmap_end(group_blocks, sb->s_blocksize * 8, bh->b_data);
 	}
 	return free_blocks - ext4_group_used_meta_blocks(sb, block_group, gdp);
+
+bitmap_corrupt:
+	ext4_error(sb, "Invalid block bitmap for group %u", block_group);
+	ext4_free_blks_set(sb, gdp, 0);
+	if (bh)
+		memset(bh->b_data, 0xff, sb->s_blocksize);
+	return 0;
 }
 
 
@@ -238,6 +268,7 @@ static int ext4_valid_block_bitmap(struct super_block *sb,
 	ext4_grpblk_t next_zero_bit;
 	ext4_fsblk_t bitmap_blk;
 	ext4_fsblk_t group_first_block;
+	unsigned int bitmap_bits = sb->s_blocksize * 8;
 
 	if (EXT4_HAS_INCOMPAT_FEATURE(sb, EXT4_FEATURE_INCOMPAT_FLEX_BG)) {
 		/* with FLEX_BG, the inode/block bitmaps and itable
@@ -252,6 +283,10 @@ static int ext4_valid_block_bitmap(struct super_block *sb,
 
 	/* check whether block bitmap block number is set */
 	bitmap_blk = ext4_block_bitmap(sb, desc);
+	if (!ext4_valid_bitmap_block(sb, bitmap_blk, block_group) ||
+	    bitmap_blk < group_first_block ||
+	    bitmap_blk - group_first_block >= bitmap_bits)
+		goto err_out;
 	offset = bitmap_blk - group_first_block;
 	if (!ext4_test_bit(offset, bh->b_data))
 		/* bad block bitmap */
@@ -259,6 +294,10 @@ static int ext4_valid_block_bitmap(struct super_block *sb,
 
 	/* check whether the inode bitmap block number is set */
 	bitmap_blk = ext4_inode_bitmap(sb, desc);
+	if (!ext4_valid_bitmap_block(sb, bitmap_blk, block_group) ||
+	    bitmap_blk < group_first_block ||
+	    bitmap_blk - group_first_block >= bitmap_bits)
+		goto err_out;
 	offset = bitmap_blk - group_first_block;
 	if (!ext4_test_bit(offset, bh->b_data))
 		/* bad block bitmap */
@@ -266,7 +305,15 @@ static int ext4_valid_block_bitmap(struct super_block *sb,
 
 	/* check whether the inode table block number is set */
 	bitmap_blk = ext4_inode_table(sb, desc);
+	if (!ext4_valid_bitmap_block(sb, bitmap_blk, block_group) ||
+	    bitmap_blk < group_first_block ||
+	    bitmap_blk - group_first_block >= bitmap_bits)
+		goto err_out;
 	offset = bitmap_blk - group_first_block;
+	if (EXT4_SB(sb)->s_itb_per_group > bitmap_bits - offset ||
+	    EXT4_SB(sb)->s_itb_per_group >
+			EXT4_BLOCKS_PER_GROUP(sb) - offset)
+		goto err_out;
 	next_zero_bit = ext4_find_next_zero_bit(bh->b_data,
 				offset + EXT4_SB(sb)->s_itb_per_group,
 				offset);
@@ -300,6 +347,12 @@ ext4_read_block_bitmap(struct super_block *sb, ext4_group_t block_group)
 	if (!desc)
 		return NULL;
 	bitmap_blk = ext4_block_bitmap(sb, desc);
+	if (!ext4_valid_bitmap_block(sb, bitmap_blk, block_group)) {
+		ext4_error(sb, "Invalid block bitmap location - "
+			   "block_group = %u, block_bitmap = %llu",
+			   block_group, bitmap_blk);
+		return NULL;
+	}
 	bh = sb_getblk(sb, bitmap_blk);
 	if (unlikely(!bh)) {
 		ext4_error(sb, "Cannot read block bitmap - "
@@ -317,7 +370,17 @@ ext4_read_block_bitmap(struct super_block *sb, ext4_group_t block_group)
 		return bh;
 	}
 	ext4_lock_group(sb, block_group);
-	if (desc->bg_flags & cpu_to_le16(EXT4_BG_BLOCK_UNINIT)) {
+	if (EXT4_HAS_RO_COMPAT_FEATURE(sb,
+				       EXT4_FEATURE_RO_COMPAT_GDT_CSUM) &&
+	    (desc->bg_flags & cpu_to_le16(EXT4_BG_BLOCK_UNINIT))) {
+		if (block_group == 0) {
+			ext4_unlock_group(sb, block_group);
+			unlock_buffer(bh);
+			put_bh(bh);
+			ext4_error(sb, "Block bitmap for bg 0 marked "
+				   "uninitialized");
+			return NULL;
+		}
 		ext4_init_block_bitmap(sb, bh, block_group, desc);
 		set_bitmap_uptodate(bh);
 		set_buffer_uptodate(bh);

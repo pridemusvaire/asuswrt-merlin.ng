@@ -412,6 +412,10 @@ static int __ext4_ext_check(const char *function, unsigned int line,
 		error_msg = "invalid magic";
 		goto corrupted;
 	}
+	if (unlikely(depth < 0 || depth > EXT4_MAX_EXTENT_DEPTH)) {
+		error_msg = "eh_depth out of bounds";
+		goto corrupted;
+	}
 	if (unlikely(le16_to_cpu(eh->eh_depth) != depth)) {
 		error_msg = "unexpected eh_depth";
 		goto corrupted;
@@ -657,10 +661,16 @@ ext4_ext_find_extent(struct inode *inode, ext4_lblk_t block,
 {
 	struct ext4_extent_header *eh;
 	struct buffer_head *bh;
-	short int depth, i, ppos = 0, alloc = 0;
+	int depth, i, ppos = 0, alloc = 0;
 
 	eh = ext_inode_hdr(inode);
 	depth = ext_depth(inode);
+	if (unlikely(depth < 0 || depth > EXT4_MAX_EXTENT_DEPTH)) {
+		EXT4_ERROR_INODE(inode, "extent tree depth is invalid: %d", depth);
+		if (!path)
+			return ERR_PTR(-EIO);
+		goto err;
+	}
 
 	/* account possible depth increase */
 	if (!path) {
@@ -676,8 +686,6 @@ ext4_ext_find_extent(struct inode *inode, ext4_lblk_t block,
 	i = depth;
 	/* walk through the tree */
 	while (i) {
-		int need_to_validate = 0;
-
 		ext_debug("depth %d: num %d, max %d\n",
 			  ppos, le16_to_cpu(eh->eh_entries), le16_to_cpu(eh->eh_max));
 
@@ -694,8 +702,6 @@ ext4_ext_find_extent(struct inode *inode, ext4_lblk_t block,
 				put_bh(bh);
 				goto err;
 			}
-			/* validate the extent entries */
-			need_to_validate = 1;
 		}
 		eh = ext_block_hdr(bh);
 		ppos++;
@@ -709,7 +715,7 @@ ext4_ext_find_extent(struct inode *inode, ext4_lblk_t block,
 		path[ppos].p_hdr = eh;
 		i--;
 
-		if (need_to_validate && ext4_ext_check(inode, eh, i))
+		if (ext4_ext_check(inode, eh, i))
 			goto err;
 	}
 
@@ -826,6 +832,7 @@ static int ext4_ext_split(handle_t *handle, struct inode *inode,
 	ext4_fsblk_t newblock, oldblock;
 	__le32 border;
 	ext4_fsblk_t *ablocks = NULL; /* array of allocated blocks */
+	size_t ext_size = 0;
 	int err = 0;
 
 	/* make decision: where to split? */
@@ -930,6 +937,10 @@ static int ext4_ext_split(handle_t *handle, struct inode *inode,
 		memmove(ex, path[depth].p_ext-m, sizeof(struct ext4_extent)*m);
 		le16_add_cpu(&neh->eh_entries, m);
 	}
+	ext_size = sizeof(struct ext4_extent_header) +
+		sizeof(struct ext4_extent) * le16_to_cpu(neh->eh_entries);
+	memset(bh->b_data + ext_size, 0,
+	       inode->i_sb->s_blocksize - ext_size);
 
 	set_buffer_uptodate(bh);
 	unlock_buffer(bh);
@@ -1020,6 +1031,11 @@ static int ext4_ext_split(handle_t *handle, struct inode *inode,
 				sizeof(struct ext4_extent_idx) * m);
 			le16_add_cpu(&neh->eh_entries, m);
 		}
+		ext_size = sizeof(struct ext4_extent_header) +
+			sizeof(struct ext4_extent_idx) *
+			le16_to_cpu(neh->eh_entries);
+		memset(bh->b_data + ext_size, 0,
+		       inode->i_sb->s_blocksize - ext_size);
 		set_buffer_uptodate(bh);
 		unlock_buffer(bh);
 
@@ -1084,6 +1100,7 @@ static int ext4_ext_grow_indepth(handle_t *handle, struct inode *inode,
 	struct ext4_extent_header *neh;
 	struct buffer_head *bh;
 	ext4_fsblk_t newblock;
+	size_t ext_size;
 	int err = 0;
 
 	newblock = ext4_ext_new_meta_block(handle, inode, path, newext, &err);
@@ -1105,7 +1122,10 @@ static int ext4_ext_grow_indepth(handle_t *handle, struct inode *inode,
 	}
 
 	/* move top-level index/leaf into new block */
-	memmove(bh->b_data, curp->p_hdr, sizeof(EXT4_I(inode)->i_data));
+	ext_size = sizeof(EXT4_I(inode)->i_data);
+	memmove(bh->b_data, curp->p_hdr, ext_size);
+	memset(bh->b_data + ext_size, 0,
+	       inode->i_sb->s_blocksize - ext_size);
 
 	/* set size of new block */
 	neh = ext_block_hdr(bh);

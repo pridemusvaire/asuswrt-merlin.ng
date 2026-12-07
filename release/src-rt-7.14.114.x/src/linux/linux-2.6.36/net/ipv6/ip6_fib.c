@@ -13,10 +13,10 @@
 
 /*
  * 	Changes:
- * 	Yuji SEKIYA @USAGI:	Support default route on router node;
- * 				remove ip6_null_entry from the top of
- * 				routing table.
- * 	Ville Nuorvala:		Fixed routing subtrees.
+	 *	Yuji SEKIYA @USAGI:	Support default route on router node;
+	 *				remove ip6_null_entry from the top of
+	 *				routing table.
+	 *	Ville Nuorvala:		Fixed routing subtrees.
  */
 #include <linux/errno.h>
 #include <linux/types.h>
@@ -772,6 +772,10 @@ int fib6_add(struct fib6_node *root, struct rt6_info *rt, struct nl_info *info)
 	err = fib6_add_rt2node(fn, rt, info);
 
 	if (err == 0) {
+		if (rt->rt6i_idev && !(rt->rt6i_flags & RTF_CACHE) &&
+		    (rt->rt6i_flags & RTF_ADDRCONF) &&
+		    (rt->rt6i_flags & (RTF_PREFIX_RT | RTF_DEFAULT)))
+			atomic_inc(&rt->rt6i_idev->ra_route_count);
 		fib6_start_gc(info->nl_net, rt);
 		if (!(rt->rt6i_flags&RTF_CACHE))
 			fib6_prune_clones(info->nl_net, pn, rt);
@@ -1112,6 +1116,10 @@ static void fib6_del_route(struct fib6_node *fn, struct rt6_info **rtp,
 	rt->rt6i_node = NULL;
 	net->ipv6.rt6_stats->fib_rt_entries--;
 	net->ipv6.rt6_stats->fib_discarded_routes++;
+	if (rt->rt6i_idev && !(rt->rt6i_flags & RTF_CACHE) &&
+	    (rt->rt6i_flags & RTF_ADDRCONF) &&
+	    (rt->rt6i_flags & (RTF_PREFIX_RT | RTF_DEFAULT)))
+		atomic_dec(&rt->rt6i_idev->ra_route_count);
 
 	/* Reset round-robin state, if necessary */
 	if (fn->rr_ptr == rt)
@@ -1427,6 +1435,7 @@ static struct fib6_gc_args
 {
 	int			timeout;
 	int			more;
+	int			pressure;
 } gc_args;
 
 static int fib6_age(struct rt6_info *rt, void *arg)
@@ -1444,6 +1453,12 @@ static int fib6_age(struct rt6_info *rt, void *arg)
 	if (rt->rt6i_flags&RTF_EXPIRES && rt->rt6i_expires) {
 		if (time_after(now, rt->rt6i_expires)) {
 			RT6_TRACE("expiring %p\n", rt);
+			return -1;
+		}
+		if (gc_args.pressure && (rt->rt6i_flags & RTF_CACHE) &&
+		    atomic_read(&rt->dst.__refcnt) == 0 &&
+		    time_after_eq(now, rt->dst.lastuse + gc_args.timeout)) {
+			RT6_TRACE("aging pmtu clone %p\n", rt);
 			return -1;
 		}
 		gc_args.more++;
@@ -1466,7 +1481,7 @@ static int fib6_age(struct rt6_info *rt, void *arg)
 
 static DEFINE_SPINLOCK(fib6_gc_lock);
 
-void fib6_run_gc(unsigned long expires, struct net *net)
+void fib6_run_gc(unsigned long expires, struct net *net, int pressure)
 {
 	if (expires != ~0UL) {
 		spin_lock_bh(&fib6_gc_lock);
@@ -1480,6 +1495,7 @@ void fib6_run_gc(unsigned long expires, struct net *net)
 		gc_args.timeout = net->ipv6.sysctl.ip6_rt_gc_interval;
 	}
 
+	gc_args.pressure = pressure;
 	gc_args.more = icmp6_dst_gc();
 
 	fib6_clean_all(net, fib6_age, 0, NULL);
@@ -1495,7 +1511,7 @@ void fib6_run_gc(unsigned long expires, struct net *net)
 
 static void fib6_gc_timer_cb(unsigned long arg)
 {
-	fib6_run_gc(0, (struct net *)arg);
+	fib6_run_gc(0, (struct net *)arg, 0);
 }
 
 static int __net_init fib6_net_init(struct net *net)

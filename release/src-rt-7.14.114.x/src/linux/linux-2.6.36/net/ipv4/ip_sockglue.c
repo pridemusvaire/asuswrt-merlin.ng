@@ -410,6 +410,7 @@ int ip_recv_error(struct sock *sk, struct msghdr *msg, int len)
 
 	memcpy(&errhdr.ee, &serr->ee, sizeof(struct sock_extended_err));
 	sin = &errhdr.offender;
+	memset(sin, 0, sizeof(*sin));
 	sin->sin_family = AF_UNSPEC;
 	if (serr->ee.ee_origin == SO_EE_ORIGIN_ICMP) {
 		struct inet_sock *inet = inet_sk(sk);
@@ -987,7 +988,8 @@ e_inval:
  */
 int ip_queue_rcv_skb(struct sock *sk, struct sk_buff *skb)
 {
-	if (!(inet_sk(sk)->cmsg_flags & IP_CMSG_PKTINFO))
+	if (!(inet_sk(sk)->cmsg_flags & IP_CMSG_PKTINFO) &&
+	    IPCB(skb)->opt.optlen == 0)
 		skb_dst_drop(skb);
 	return sock_queue_rcv_skb(sk, skb);
 }

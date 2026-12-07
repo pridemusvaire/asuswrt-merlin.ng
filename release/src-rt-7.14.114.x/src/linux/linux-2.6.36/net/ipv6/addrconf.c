@@ -355,6 +355,7 @@ static struct inet6_dev * ipv6_add_dev(struct net_device *dev)
 		return NULL;
 
 	rwlock_init(&ndev->lock);
+	atomic_set(&ndev->ra_route_count, 0);
 	ndev->dev = dev;
 	INIT_LIST_HEAD(&ndev->addr_list);
 
@@ -1679,13 +1680,17 @@ static void
 addrconf_prefix_route(struct in6_addr *pfx, int plen, struct net_device *dev,
 		      unsigned long expires, u32 flags)
 {
+	extern int ip6_route_add_ra(struct fib6_config *cfg);
+	int reject_route = dev->type == ARPHRD_PPP &&
+		ipv6_addr_scope(pfx) == IPV6_ADDR_SCOPE_GLOBAL;
 	struct fib6_config cfg = {
 		.fc_table = RT6_TABLE_PREFIX,
-		.fc_metric = IP6_RT_PRIO_ADDRCONF,
+		.fc_metric = reject_route ? 1 : IP6_RT_PRIO_ADDRCONF,
 		.fc_ifindex = dev->ifindex,
 		.fc_expires = expires,
 		.fc_dst_len = plen,
-		.fc_flags = RTF_UP | flags,
+		.fc_flags = RTF_UP | flags |
+			(reject_route ? RTF_REJECT | RTF_ADDRCONF | RTF_PREFIX_RT : 0),
 		.fc_nlinfo.nl_net = dev_net(dev),
 		.fc_protocol = RTPROT_KERNEL,
 	};
@@ -1701,7 +1706,11 @@ addrconf_prefix_route(struct in6_addr *pfx, int plen, struct net_device *dev,
 		cfg.fc_flags |= RTF_NONEXTHOP;
 #endif
 
-	ip6_route_add(&cfg);
+	if ((flags & (RTF_ADDRCONF | RTF_PREFIX_RT)) ==
+	    (RTF_ADDRCONF | RTF_PREFIX_RT))
+		ip6_route_add_ra(&cfg);
+	else
+		ip6_route_add(&cfg);
 }
 
 /* Create "default" multicast route to the interface */
@@ -1816,7 +1825,9 @@ void addrconf_prefix_rcv(struct net_device *dev, u8 *opt, int len)
 	 *	2) Configure prefixes with the auto flag set
 	 */
 
-	if (pinfo->onlink) {
+	if (pinfo->onlink ||
+	    (dev->type == ARPHRD_PPP &&
+	     ipv6_addr_scope(&pinfo->prefix) == IPV6_ADDR_SCOPE_GLOBAL)) {
 		struct rt6_info *rt;
 		unsigned long rt_expires;
 
@@ -1835,8 +1846,10 @@ void addrconf_prefix_rcv(struct net_device *dev, u8 *opt, int len)
 
 		rt = rt6_lookup(net, &pinfo->prefix, NULL,
 				dev->ifindex, 1);
-#if 0
-		if (rt && addrconf_is_prefix_route(rt)) {
+		if (rt && rt->rt6i_dev == dev &&
+		    rt->rt6i_dst.plen == pinfo->prefix_len &&
+		    (rt->rt6i_flags & (RTF_ADDRCONF | RTF_PREFIX_RT)) ==
+				(RTF_ADDRCONF | RTF_PREFIX_RT)) {
 			/* Autoconf prefix route */
 			if (valid_lft == 0) {
 				ip6_del_rt(rt);
@@ -1850,8 +1863,6 @@ void addrconf_prefix_rcv(struct net_device *dev, u8 *opt, int len)
 				rt->rt6i_expires = 0;
 			}
 		} else if (valid_lft) {
-#endif
-		if (valid_lft) {
 			clock_t expires = 0;
 			int flags = RTF_ADDRCONF | RTF_PREFIX_RT;
 			if (addrconf_finite_timeout(rt_expires)) {

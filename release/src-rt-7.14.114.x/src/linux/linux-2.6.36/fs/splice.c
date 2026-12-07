@@ -995,13 +995,19 @@ generic_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 {
 	struct address_space *mapping = out->f_mapping;
 	struct inode *inode = mapping->host;
-	struct splice_desc sd = {
-		.total_len = len,
-		.flags = flags,
-		.pos = *ppos,
-		.u.file = out,
-	};
+	struct splice_desc sd;
 	ssize_t ret;
+
+	ret = generic_write_checks(out, ppos, &len, S_ISBLK(inode->i_mode));
+	if (ret)
+		return ret;
+	if (!len)
+		return 0;
+
+	sd.total_len = len;
+	sd.flags = flags;
+	sd.pos = *ppos;
+	sd.u.file = out;
 
 	pipe_lock(pipe);
 
@@ -1400,7 +1406,7 @@ static ssize_t BCMFASTPATH_HOST do_splice_from_socket(struct file *file, struct 
 				     loff_t __user *off_out, size_t count)
 {
 	struct address_space *mapping = file->f_mapping;
-	struct inode *inode = mapping->host;
+	struct inode *inode;
 	loff_t pos, start_pos;
 	int count_tmp, copied_bytes;
 	int err = 0;
@@ -1411,6 +1417,12 @@ static ssize_t BCMFASTPATH_HOST do_splice_from_socket(struct file *file, struct 
 	struct msghdr msg;
 	long rcvtimeo;
 	int ret;
+
+	if (!mapping || !mapping->a_ops || !mapping->a_ops->write_begin ||
+	    !mapping->a_ops->write_end)
+		return -EINVAL;
+
+	inode = mapping->host;
 
 	if (count > MAX_PAGES_PER_RECVFILE * PAGE_SIZE) {
 		printk(KERN_WARNING "%s: count(%u) exceeds maxinum\n", __func__, count);
@@ -1449,6 +1461,12 @@ static ssize_t BCMFASTPATH_HOST do_splice_from_socket(struct file *file, struct 
 	err = generic_write_checks(file, &pos, &count, S_ISBLK(inode->i_mode));
 	if (err != 0 || count == 0)
 		goto done;
+
+	if (count > MAX_PAGES_PER_RECVFILE * PAGE_CACHE_SIZE -
+			(pos & (PAGE_CACHE_SIZE - 1))) {
+		err = -EINVAL;
+		goto done;
+	}
 
 	file_remove_suid(file);
 	file_update_time(file);

@@ -706,7 +706,7 @@ static void udp4_hwcsum_outgoing(struct sock *sk, struct sk_buff *skb,
 /*
  * Push out all pending data as one UDP datagram. Socket is locked.
  */
-static int udp_push_pending_frames(struct sock *sk)
+int udp_push_pending_frames(struct sock *sk)
 {
 	struct udp_sock  *up = udp_sk(sk);
 	struct inet_sock *inet = inet_sk(sk);
@@ -768,6 +768,7 @@ out:
 	up->pending = 0;
 	return err;
 }
+EXPORT_SYMBOL(udp_push_pending_frames);
 
 int udp_sendmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 		size_t len)
@@ -776,6 +777,10 @@ int udp_sendmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 	struct udp_sock *up = udp_sk(sk);
 	int ulen = len;
 	struct ipcm_cookie ipc;
+	union {
+		struct ip_options opt;
+		unsigned char data[sizeof(struct ip_options) + 40];
+	} optbuf;
 	struct rtable *rt = NULL;
 	int free = 0;
 	int connected = 0;
@@ -856,8 +861,19 @@ int udp_sendmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 			free = 1;
 		connected = 0;
 	}
-	if (!ipc.opt)
-		ipc.opt = inet->opt;
+	if (!ipc.opt) {
+		lock_sock(sk);
+		if (inet->opt) {
+			if (inet->opt->optlen > 40) {
+				release_sock(sk);
+				return -EINVAL;
+			}
+			memcpy(optbuf.data, inet->opt,
+			       sizeof(struct ip_options) + inet->opt->optlen);
+			ipc.opt = (struct ip_options *)optbuf.data;
+		}
+		release_sock(sk);
+	}
 
 	saddr = ipc.addr;
 	ipc.addr = faddr = daddr;
@@ -1130,9 +1146,6 @@ int udp_recvmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 	/*
 	 *	Check any passed addresses
 	 */
-	if (addr_len)
-		*addr_len = sizeof(*sin);
-
 	if (flags & MSG_ERRQUEUE)
 		return ip_recv_error(sk, msg, len);
 
@@ -1187,6 +1200,8 @@ try_again:
 		sin->sin_port = udp_hdr(skb)->source;
 		sin->sin_addr.s_addr = ip_hdr(skb)->saddr;
 		memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
+		if (addr_len)
+			*addr_len = sizeof(*sin);
 	}
 	if (inet->cmsg_flags)
 		ip_cmsg_recv(msg, skb);
@@ -1212,7 +1227,7 @@ csum_copy_err:
 }
 
 
-int udp_disconnect(struct sock *sk, int flags)
+static int __udp_disconnect(struct sock *sk, int flags)
 {
 	struct inet_sock *inet = inet_sk(sk);
 	/*
@@ -1233,6 +1248,16 @@ int udp_disconnect(struct sock *sk, int flags)
 	}
 	sk_dst_reset(sk);
 	return 0;
+}
+
+int udp_disconnect(struct sock *sk, int flags)
+{
+	int err;
+
+	lock_sock(sk);
+	err = __udp_disconnect(sk, flags);
+	release_sock(sk);
+	return err;
 }
 EXPORT_SYMBOL(udp_disconnect);
 

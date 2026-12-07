@@ -241,6 +241,13 @@ unsigned int ebt_do_table (unsigned int hook, struct sk_buff *skb,
 			acpar.targinfo = t->data;
 			verdict = t->u.target->target(skb, &acpar);
 		}
+		if ((t->u.target->target && verdict != EBT_ACCEPT &&
+		     verdict != EBT_DROP && verdict != EBT_CONTINUE &&
+		     verdict != EBT_RETURN) ||
+		    (!t->u.target->target && verdict < -NUM_STANDARD_TARGETS)) {
+			read_unlock_bh(&table->lock);
+			return NF_DROP;
+		}
 		if (verdict == EBT_ACCEPT) {
 			read_unlock_bh(&table->lock);
 			return NF_ACCEPT;
@@ -251,13 +258,13 @@ unsigned int ebt_do_table (unsigned int hook, struct sk_buff *skb,
 		}
 		if (verdict == EBT_RETURN) {
 letsreturn:
+			if (sp <= 0 || !cs) {
 #ifdef CONFIG_NETFILTER_DEBUG
-			if (sp == 0) {
 				BUGPRINT("RETURN on base chain");
-				/* act like this is EBT_CONTINUE */
-				goto letscontinue;
-			}
 #endif
+				read_unlock_bh(&table->lock);
+				return NF_DROP;
+			}
 			sp--;
 			/* put all the local variables right */
 			i = cs[sp].n;
@@ -278,6 +285,10 @@ letsreturn:
 		}
 #endif
 		/* jump to a udc */
+		if (!cs) {
+			read_unlock_bh(&table->lock);
+			return NF_DROP;
+		}
 		cs[sp].n = i + 1;
 		cs[sp].chaininfo = chaininfo;
 		cs[sp].e = ebt_next_entry(point);
@@ -398,6 +409,10 @@ ebt_check_watcher(struct ebt_entry_watcher *w, struct xt_tgchk_param *par,
 	watcher = xt_request_find_target(NFPROTO_BRIDGE, w->u.name, 0);
 	if (IS_ERR(watcher))
 		return PTR_ERR(watcher);
+	if (watcher->family != NFPROTO_BRIDGE) {
+		module_put(watcher->me);
+		return -EINVAL;
+	}
 	w->u.watcher = watcher;
 
 	par->target   = watcher;
@@ -713,6 +728,11 @@ ebt_check_entry(struct ebt_entry *e, struct net *net,
 	target = xt_request_find_target(NFPROTO_BRIDGE, t->u.name, 0);
 	if (IS_ERR(target)) {
 		ret = PTR_ERR(target);
+		goto cleanup_watchers;
+	}
+	if (target->family != NFPROTO_BRIDGE) {
+		module_put(target->me);
+		ret = -EINVAL;
 		goto cleanup_watchers;
 	}
 
@@ -1084,6 +1104,7 @@ static int do_replace(struct net *net, const void __user *user,
 
 	if (copy_from_user(&tmp, user, sizeof(tmp)) != 0)
 		return -EFAULT;
+	tmp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	if (len != sizeof(tmp) + tmp.entries_size) {
 		BUGPRINT("Wrong len argument\n");
@@ -1314,6 +1335,7 @@ static int update_counters(struct net *net, const void __user *user,
 
 	if (copy_from_user(&hlp, user, sizeof(hlp)))
 		return -EFAULT;
+	hlp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	if (len != sizeof(hlp) + hlp.num_counters * sizeof(struct ebt_counter))
 		return -EINVAL;
@@ -1481,6 +1503,7 @@ static int do_ebt_get_ctl(struct sock *sk, int cmd, void __user *user, int *len)
 
 	if (copy_from_user(&tmp, user, sizeof(tmp)))
 		return -EFAULT;
+	tmp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	t = find_table_lock(sock_net(sk), tmp.name, &ret, &ebt_mutex);
 	if (!t)
@@ -2164,6 +2187,7 @@ static int compat_copy_ebt_replace_from_user(struct ebt_replace *repl,
 
 	if (copy_from_user(&tmp, user, sizeof(tmp)))
 		return -EFAULT;
+	tmp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	if (len != sizeof(tmp) + tmp.entries_size)
 		return -EINVAL;
@@ -2292,6 +2316,7 @@ static int compat_update_counters(struct net *net, void __user *user,
 
 	if (copy_from_user(&hlp, user, sizeof(hlp)))
 		return -EFAULT;
+	hlp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	/* try real handler in case userland supplied needed padding */
 	if (len != sizeof(hlp) + hlp.num_counters * sizeof(struct ebt_counter))
@@ -2339,6 +2364,7 @@ static int compat_do_ebt_get_ctl(struct sock *sk, int cmd,
 
 	if (copy_from_user(&tmp, user, sizeof(tmp)))
 		return -EFAULT;
+	tmp.name[EBT_TABLE_MAXNAMELEN - 1] = '\0';
 
 	t = find_table_lock(sock_net(sk), tmp.name, &ret, &ebt_mutex);
 	if (!t)

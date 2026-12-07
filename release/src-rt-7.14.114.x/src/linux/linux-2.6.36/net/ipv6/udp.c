@@ -880,10 +880,15 @@ static int udp_v6_push_pending_frames(struct sock *sk)
 	struct udphdr *uh;
 	struct udp_sock  *up = udp_sk(sk);
 	struct inet_sock *inet = inet_sk(sk);
-	struct flowi *fl = &inet->cork.fl;
+	struct flowi *fl;
 	int err = 0;
 	int is_udplite = IS_UDPLITE(sk);
 	__wsum csum = 0;
+
+	if (up->pending == AF_INET)
+		return udp_push_pending_frames(sk);
+
+	fl = &inet->cork.fl;
 
 	/* Grab the skbuff where UDP header space exists. */
 	if ((skb = skb_peek(&sk->sk_write_queue)) == NULL)
@@ -940,6 +945,7 @@ int udpv6_sendmsg(struct kiocb *iocb, struct sock *sk,
 	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) msg->msg_name;
 	struct in6_addr *daddr, *final_p, final;
 	struct ipv6_txoptions *opt = NULL;
+	struct ipv6_txoptions *opt_to_free = NULL;
 	struct ip6_flowlabel *flowlabel = NULL;
 	struct flowi fl;
 	struct dst_entry *dst;
@@ -1093,8 +1099,19 @@ do_udp_sendmsg:
 			opt = NULL;
 		connected = 0;
 	}
-	if (opt == NULL)
-		opt = np->opt;
+	if (opt == NULL) {
+		lock_sock(sk);
+		if (np->opt) {
+			opt = ipv6_dup_options(sk, np->opt);
+			if (!opt) {
+				release_sock(sk);
+				err = -ENOBUFS;
+				goto out;
+			}
+			opt_to_free = opt;
+		}
+		release_sock(sk);
+	}
 	if (flowlabel)
 		opt = fl6_merge_options(&opt_space, flowlabel, opt);
 	opt = ipv6_fixup_options(&opt_space, opt);
@@ -1201,6 +1218,8 @@ do_append_data:
 out:
 	dst_release(dst);
 	fl6_sock_release(flowlabel);
+	if (opt_to_free)
+		sock_kfree_s(sk, opt_to_free, opt_to_free->tot_len);
 	if (!err)
 		return len;
 	/*
@@ -1297,7 +1316,8 @@ static struct sk_buff *udp6_ufo_fragment(struct sk_buff *skb, int features)
 {
 	struct sk_buff *segs = ERR_PTR(-EINVAL);
 	unsigned int mss;
-	unsigned int unfrag_ip6hlen, unfrag_len;
+	int unfrag_ip6hlen;
+	unsigned int unfrag_len;
 	struct frag_hdr *fptr;
 	u8 *mac_start, *prevhdr;
 	u8 nexthdr;
@@ -1341,6 +1361,10 @@ static struct sk_buff *udp6_ufo_fragment(struct sk_buff *skb, int features)
 	 * bytes to insert fragment header.
 	 */
 	unfrag_ip6hlen = ip6_find_1stfragopt(skb, &prevhdr);
+	if (unfrag_ip6hlen < 0) {
+		segs = ERR_PTR(unfrag_ip6hlen);
+		goto out;
+	}
 	nexthdr = *prevhdr;
 	*prevhdr = NEXTHDR_FRAGMENT;
 	unfrag_len = skb_network_header(skb) - skb_mac_header(skb) +

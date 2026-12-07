@@ -654,6 +654,14 @@ long keyctl_read_key(key_serial_t keyid, char __user *buffer, size_t buflen)
 
 	key = key_ref_to_ptr(key_ref);
 
+	down_read(&key->sem);
+	if (test_bit(KEY_FLAG_NEGATIVE, &key->flags)) {
+		up_read(&key->sem);
+		ret = -ENOKEY;
+		goto error2;
+	}
+	up_read(&key->sem);
+
 	/* see if we can read it directly */
 	ret = key_permission(key_ref, KEY_READ);
 	if (ret == 0)
@@ -672,17 +680,17 @@ long keyctl_read_key(key_serial_t keyid, char __user *buffer, size_t buflen)
 
 	/* the key is probably readable - now try to read it */
 can_read_key:
+	down_read(&key->sem);
 	ret = key_validate(key);
 	if (ret == 0) {
 		ret = -EOPNOTSUPP;
 		if (key->type->read) {
 			/* read the data with the semaphore held (since we
 			 * might sleep) */
-			down_read(&key->sem);
 			ret = key->type->read(key, buffer, buflen);
-			up_read(&key->sem);
 		}
 	}
+	up_read(&key->sem);
 
 error2:
 	key_put(key);

@@ -931,6 +931,14 @@ EXPORT_SYMBOL(start_tty);
  *	read calls may be outstanding in parallel.
  */
 
+static void tty_update_time(struct inode *inode, struct timespec *time)
+{
+	struct timespec now = current_fs_time(inode->i_sb);
+
+	if (now.tv_sec - time->tv_sec >= 8)
+		time->tv_sec = now.tv_sec;
+}
+
 static ssize_t tty_read(struct file *file, char __user *buf, size_t count,
 			loff_t *ppos)
 {
@@ -953,7 +961,7 @@ static ssize_t tty_read(struct file *file, char __user *buf, size_t count,
 		i = -EIO;
 	tty_ldisc_deref(ld);
 	if (i > 0)
-		inode->i_atime = current_fs_time(inode->i_sb);
+		tty_update_time(inode, &inode->i_atime);
 	return i;
 }
 
@@ -1038,7 +1046,7 @@ static inline ssize_t do_tty_write(
 	}
 	if (written) {
 		struct inode *inode = file->f_path.dentry->d_inode;
-		inode->i_mtime = current_fs_time(inode->i_sb);
+		tty_update_time(inode, &inode->i_mtime);
 		ret = written;
 	}
 out:
@@ -2298,10 +2306,10 @@ static int tiocspgrp(struct tty_struct *tty, struct tty_struct *real_tty, pid_t 
 	if (session_of_pgrp(pgrp) != task_session(current))
 		goto out_unlock;
 	retval = 0;
-	spin_lock_irqsave(&tty->ctrl_lock, flags);
+	spin_lock_irqsave(&real_tty->ctrl_lock, flags);
 	put_pid(real_tty->pgrp);
 	real_tty->pgrp = get_pid(pgrp);
-	spin_unlock_irqrestore(&tty->ctrl_lock, flags);
+	spin_unlock_irqrestore(&real_tty->ctrl_lock, flags);
 out_unlock:
 	rcu_read_unlock();
 	return retval;
@@ -2552,7 +2560,10 @@ long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case TIOCGSID:
 		return tiocgsid(tty, real_tty, p);
 	case TIOCGETD:
-		return put_user(tty->ldisc->ops->num, (int __user *)p);
+		ld = tty_ldisc_ref_wait(tty);
+		retval = put_user(ld->ops->num, (int __user *)p);
+		tty_ldisc_deref(ld);
+		return retval;
 	case TIOCSETD:
 		return tiocsetd(tty, p);
 	/*
@@ -2749,6 +2760,7 @@ void initialize_tty_struct(struct tty_struct *tty,
 	tty_buffer_init(tty);
 	mutex_init(&tty->termios_mutex);
 	mutex_init(&tty->ldisc_mutex);
+	mutex_init(&tty->ldisc_change_mutex);
 	init_waitqueue_head(&tty->write_wait);
 	init_waitqueue_head(&tty->read_wait);
 	INIT_WORK(&tty->hangup_work, do_tty_hangup);

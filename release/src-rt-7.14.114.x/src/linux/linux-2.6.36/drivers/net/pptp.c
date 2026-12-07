@@ -578,7 +578,9 @@ static int pptp_rcv_core(struct sock *sk,struct sk_buff *skb)
 			goto drop;
 		return NET_RX_SUCCESS;
 	}
-	
+	if (!pskb_may_pull(skb, sizeof(*header)))
+		goto drop;
+
 	header = (struct pptp_gre_header *)(skb->data);
 
 	/* test if acknowledgement present */
@@ -604,8 +606,8 @@ static int pptp_rcv_core(struct sock *sk,struct sk_buff *skb)
 
 	/* no ack present? */
 	if (!PPTP_GRE_IS_A(header->ver)) headersize -= sizeof(header->ack);
-	/* check for incomplete packet (length smaller than expected) */
-	if (skb->len - headersize < payload_len){
+	/* Ensure the complete header and payload are present and linear. */
+	if (!pskb_may_pull(skb, headersize + payload_len)){
 #ifdef DEBUG
 		if (log_level>=1)
 			printk(KERN_INFO"PPTP: discarding truncated packet (expected %d, got %d bytes)\n",
@@ -774,7 +776,11 @@ static int pptp_bind(struct socket *sock,struct sockaddr *uservaddr,int sockaddr
 	struct sockaddr_pppox *sp = (struct sockaddr_pppox *) uservaddr;
 	struct pppox_sock *po = pppox_sk(sk);
 	struct pptp_opt *opt=&po->proto.pptp;
+	struct pptp_addr old_addr;
 	int error=0;
+
+	if (sockaddr_len < sizeof(struct sockaddr_pppox))
+		return -EINVAL;
 
 #ifdef DEBUG	
 	if (log_level>=1)
@@ -783,14 +789,27 @@ static int pptp_bind(struct socket *sock,struct sockaddr *uservaddr,int sockaddr
 #endif
 	lock_sock(sk);
 
+	if (SK_STATE(sk) & PPPOX_DEAD) {
+		error = -EBADF;
+		goto out;
+	}
+	if (opt->src_addr.call_id) {
+		error = -EINVAL;
+		goto out;
+	}
+
+	old_addr = opt->src_addr;
 	opt->src_addr=sp->sa_addr.pptp;
-	if (add_chan(po))
+	if (add_chan(po)) {
+		opt->src_addr = old_addr;
 		error=-EBUSY;
+	}
 #ifdef DEBUG
 	if (log_level>=1)
 		printk(KERN_INFO"PPTP: using call_id %i\n",opt->src_addr.call_id);
 #endif
 
+out:
 	release_sock(sk);
 	return error;
 }
@@ -804,6 +823,9 @@ static int pptp_connect(struct socket *sock, struct sockaddr *uservaddr,
 	struct pptp_opt *opt = &po->proto.pptp;
 	struct rtable *rt;     			/* Route to the other host */
 	int error=0;
+
+	if (sockaddr_len < sizeof(struct sockaddr_pppox))
+		return -EINVAL;
 
 	if (sp->sa_protocol != PX_PROTO_PPTP)
 		return -EINVAL;
@@ -882,7 +904,9 @@ static int pptp_connect(struct socket *sock, struct sockaddr *uservaddr,
 	po->chan.mtu=dst_mtu(&rt->dst);
 	if (!po->chan.mtu) po->chan.mtu=PPP_MTU;
 #endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2,6,0)
 	ip_rt_put(rt);
+#endif
 	po->chan.mtu-=PPTP_HEADER_OVERHEAD;
 
 	po->chan.hdrlen=2+sizeof(struct pptp_gre_header);
@@ -907,6 +931,7 @@ static int pptp_getname(struct socket *sock, struct sockaddr *uaddr,
 	int len = sizeof(struct sockaddr_pppox);
 	struct sockaddr_pppox sp;
 
+	memset(&sp, 0, sizeof(sp));
 	sp.sa_family	= AF_PPPOX;
 	sp.sa_protocol	= PX_PROTO_PPTP;
 	sp.sa_addr.pptp=pppox_sk(sock->sk)->proto.pptp.src_addr;
@@ -1051,6 +1076,7 @@ out:
 #else
 static void pptp_sock_destruct(struct sock *sk)
 {
+	sk_dst_reset(sk);
     if (!(SK_STATE(sk) & PPPOX_DEAD)){
 	    del_chan(pppox_sk(sk));
 	    pppox_unbind_sock(sk);

@@ -1070,7 +1070,7 @@ static struct inode *ext4_nfs_get_inode(struct super_block *sb,
 	 * Currently we don't know the generation for parent directory, so
 	 * a generation of 0 means "accept any"
 	 */
-	inode = ext4_iget(sb, ino);
+	inode = ext4_iget(sb, ino, 0);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 	if (generation && inode->i_generation != generation) {
@@ -1951,6 +1951,8 @@ static int ext4_check_descriptors(struct super_block *sb)
 	ext4_fsblk_t block_bitmap;
 	ext4_fsblk_t inode_bitmap;
 	ext4_fsblk_t inode_table;
+	ext4_fsblk_t group_first_block;
+	ext4_fsblk_t system_zone_end;
 	int flexbg_flag = 0;
 	ext4_group_t i;
 
@@ -1990,6 +1992,22 @@ static int ext4_check_descriptors(struct super_block *sb)
 			       "(block %llu)!", i, inode_table);
 			return 0;
 		}
+		if (!flexbg_flag && ext4_bg_has_super(sb, i)) {
+			group_first_block = ext4_group_first_block_no(sb, i);
+			system_zone_end = group_first_block +
+				ext4_bg_num_gdb(sb, i) + 1;
+			if ((block_bitmap >= group_first_block &&
+			     block_bitmap < system_zone_end) ||
+			    (inode_bitmap >= group_first_block &&
+			     inode_bitmap < system_zone_end) ||
+			    (inode_table < system_zone_end &&
+			     inode_table + sbi->s_itb_per_group > group_first_block)) {
+				ext4_msg(sb, KERN_ERR, "ext4_check_descriptors: "
+				       "metadata for group %u overlaps superblock/GDT",
+				       i);
+				return 0;
+			}
+		}
 		ext4_lock_group(sb, i);
 		if (!ext4_group_desc_csum_verify(sbi, i, gdp)) {
 			ext4_msg(sb, KERN_ERR, "ext4_check_descriptors: "
@@ -2028,23 +2046,26 @@ static int ext4_check_descriptors(struct super_block *sb)
  * e2fsck was run on this filesystem, and it must have already done the orphan
  * inode cleanup for us, so we can safely abort without any further action.
  */
-static void ext4_orphan_cleanup(struct super_block *sb,
+static int ext4_orphan_cleanup(struct super_block *sb,
 				struct ext4_super_block *es)
 {
 	unsigned int s_flags = sb->s_flags;
+	unsigned int max_orphans = le32_to_cpu(es->s_inodes_count);
+	unsigned int nr_seen = 0;
 	int nr_orphans = 0, nr_truncates = 0;
+	int err = 0;
 #ifdef CONFIG_QUOTA
 	int i;
 #endif
 	if (!es->s_last_orphan) {
 		jbd_debug(4, "no orphan inodes to clean up\n");
-		return;
+		return 0;
 	}
 
 	if (bdev_read_only(sb->s_bdev)) {
 		ext4_msg(sb, KERN_ERR, "write access "
 			"unavailable, skipping orphan cleanup");
-		return;
+		return 0;
 	}
 
 	if (EXT4_SB(sb)->s_mount_state & EXT4_ERROR_FS) {
@@ -2053,7 +2074,7 @@ static void ext4_orphan_cleanup(struct super_block *sb,
 				  "clearing orphan list.\n");
 		es->s_last_orphan = 0;
 		jbd_debug(1, "Skipping orphan recovery on fs with errors.\n");
-		return;
+		return 0;
 	}
 
 	if (s_flags & MS_RDONLY) {
@@ -2077,12 +2098,22 @@ static void ext4_orphan_cleanup(struct super_block *sb,
 
 	while (es->s_last_orphan) {
 		struct inode *inode;
+		__u32 ino;
 
-		inode = ext4_orphan_get(sb, le32_to_cpu(es->s_last_orphan));
+		if (nr_seen >= max_orphans) {
+			ext4_msg(sb, KERN_ERR,
+				 "orphan list exceeds inode count; aborting recovery");
+			err = -EIO;
+			break;
+		}
+		ino = le32_to_cpu(es->s_last_orphan);
+
+		inode = ext4_orphan_get(sb, ino);
 		if (IS_ERR(inode)) {
 			es->s_last_orphan = 0;
 			break;
 		}
+		nr_seen++;
 
 		list_add(&EXT4_I(inode)->i_orphan, &EXT4_SB(sb)->s_orphan);
 		dquot_initialize(inode);
@@ -2103,6 +2134,21 @@ static void ext4_orphan_cleanup(struct super_block *sb,
 			nr_orphans++;
 		}
 		iput(inode);  /* The delete magic happens here! */
+		if (le32_to_cpu(es->s_last_orphan) == ino) {
+			ext4_msg(sb, KERN_ERR,
+				 "orphan list failed to advance at inode %u; "
+				 "aborting recovery", ino);
+			err = -EIO;
+			break;
+		}
+	}
+	if (err) {
+		struct list_head *pos, *next;
+
+		mutex_lock(&EXT4_SB(sb)->s_orphan_lock);
+		list_for_each_safe(pos, next, &EXT4_SB(sb)->s_orphan)
+			list_del_init(pos);
+		mutex_unlock(&EXT4_SB(sb)->s_orphan_lock);
 	}
 
 #define PLURAL(x) (x), ((x) == 1) ? "" : "s"
@@ -2121,6 +2167,7 @@ static void ext4_orphan_cleanup(struct super_block *sb,
 	}
 #endif
 	sb->s_flags = s_flags; /* Restore MS_RDONLY status */
+	return err;
 }
 
 /*
@@ -2758,6 +2805,11 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 	} else {
 		sbi->s_inode_size = le16_to_cpu(es->s_inode_size);
 		sbi->s_first_ino = le32_to_cpu(es->s_first_ino);
+		if (sbi->s_first_ino < EXT4_GOOD_OLD_FIRST_INO) {
+			ext4_msg(sb, KERN_ERR, "invalid first ino: %u",
+				sbi->s_first_ino);
+			goto failed_mount;
+		}
 		if ((sbi->s_inode_size < EXT4_GOOD_OLD_INODE_SIZE) ||
 		    (!is_power_of_2(sbi->s_inode_size)) ||
 		    (sbi->s_inode_size > blocksize)) {
@@ -2885,6 +2937,15 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 			(EXT4_MAX_BLOCK_FILE_PHYS / EXT4_BLOCKS_PER_GROUP(sb)));
 	db_count = (sbi->s_groups_count + EXT4_DESC_PER_BLOCK(sb) - 1) /
 		   EXT4_DESC_PER_BLOCK(sb);
+	if (le16_to_cpu(es->s_reserved_gdt_blocks) > blocksize / 4) {
+		ext4_msg(sb, KERN_ERR, "too many reserved GDT blocks");
+		goto failed_mount;
+	}
+	if (EXT4_HAS_INCOMPAT_FEATURE(sb, EXT4_FEATURE_INCOMPAT_META_BG) &&
+	    le32_to_cpu(es->s_first_meta_bg) > db_count) {
+		ext4_msg(sb, KERN_ERR, "invalid first meta block group");
+		goto failed_mount;
+	}
 	sbi->s_group_desc = kmalloc(db_count * sizeof(struct buffer_head *),
 				    GFP_KERNEL);
 	if (sbi->s_group_desc == NULL) {
@@ -2909,6 +2970,7 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 			goto failed_mount2;
 		}
 	}
+	sbi->s_gdb_count = db_count;
 	if (!ext4_check_descriptors(sb)) {
 		ext4_msg(sb, KERN_ERR, "group descriptors corrupted!");
 		goto failed_mount2;
@@ -2921,7 +2983,6 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 			goto failed_mount2;
 		}
 
-	sbi->s_gdb_count = db_count;
 	get_random_bytes(&sbi->s_next_generation, sizeof(u32));
 	spin_lock_init(&sbi->s_next_gen_lock);
 
@@ -2960,6 +3021,11 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 	    EXT4_HAS_COMPAT_FEATURE(sb, EXT4_FEATURE_COMPAT_HAS_JOURNAL)) {
 		if (ext4_load_journal(sb, es, journal_devnum))
 			goto failed_mount3;
+		if (!ext4_check_descriptors(sb)) {
+			ext4_msg(sb, KERN_ERR,
+				 "group descriptors corrupted after journal recovery!");
+			goto failed_mount_wq;
+		}
 	} else if (test_opt(sb, NOLOAD) && !(sb->s_flags & MS_RDONLY) &&
 	      EXT4_HAS_INCOMPAT_FEATURE(sb, EXT4_FEATURE_INCOMPAT_RECOVER)) {
 		ext4_msg(sb, KERN_ERR, "required journal recovery "
@@ -3050,7 +3116,7 @@ no_journal:
 	 * so we can safely mount the rest of the filesystem now.
 	 */
 
-	root = ext4_iget(sb, EXT4_ROOT_INO);
+	root = ext4_iget(sb, EXT4_ROOT_INO, EXT4_IGET_SPECIAL);
 	if (IS_ERR(root)) {
 		ext4_msg(sb, KERN_ERR, "get root inode failed");
 		ret = PTR_ERR(root);
@@ -3141,7 +3207,16 @@ no_journal:
 	};
 
 	EXT4_SB(sb)->s_mount_state |= EXT4_ORPHAN_FS;
-	ext4_orphan_cleanup(sb, es);
+	err = ext4_orphan_cleanup(sb, es);
+	if (err) {
+		kobject_del(&sbi->s_kobj);
+		kobject_put(&sbi->s_kobj);
+		wait_for_completion(&sbi->s_kobj_unregister);
+		ext4_mb_release(sb);
+		ext4_ext_release(sb);
+		ext4_xattr_put_super(sb);
+		goto failed_mount4;
+	}
 	EXT4_SB(sb)->s_mount_state &= ~EXT4_ORPHAN_FS;
 	if (needs_recovery) {
 		ext4_msg(sb, KERN_INFO, "recovery complete");
@@ -3257,7 +3332,7 @@ static journal_t *ext4_get_journal(struct super_block *sb,
 	 * things happen if we iget() an unused inode, as the subsequent
 	 * iput() will try to delete it. */
 
-	journal_inode = ext4_iget(sb, journal_inum);
+	journal_inode = ext4_iget(sb, journal_inum, EXT4_IGET_SPECIAL);
 	if (IS_ERR(journal_inode)) {
 		ext4_msg(sb, KERN_ERR, "no journal found");
 		return NULL;
@@ -3392,6 +3467,14 @@ static int ext4_load_journal(struct super_block *sb,
 	int really_read_only;
 
 	BUG_ON(!EXT4_HAS_COMPAT_FEATURE(sb, EXT4_FEATURE_COMPAT_HAS_JOURNAL));
+	if (journal_inum &&
+	    (journal_inum < EXT4_ROOT_INO ||
+	     journal_inum >= EXT4_FIRST_INO(sb) ||
+	     journal_inum > le32_to_cpu(EXT4_SB(sb)->s_es->s_inodes_count))) {
+		ext4_msg(sb, KERN_ERR, "invalid journal inode number: %u",
+			 journal_inum);
+		return -EINVAL;
+	}
 
 	if (journal_devnum &&
 	    journal_devnum != le32_to_cpu(es->s_journal_dev)) {

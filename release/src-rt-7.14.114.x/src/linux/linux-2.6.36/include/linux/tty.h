@@ -260,6 +260,7 @@ struct tty_struct {
 
 	/* Protects ldisc changes: Lock tty not pty */
 	struct mutex ldisc_mutex;
+	/* Serializes ldisc changes across a tty/pty pair. */
 	struct tty_ldisc *ldisc;
 
 	struct mutex termios_mutex;
@@ -325,6 +326,9 @@ struct tty_struct {
 	/* If the tty has a pending do_SAK, queue it here - akpm */
 	struct work_struct SAK_work;
 	struct tty_port *port;
+#ifndef __GENKSYMS__ /* security backport: appended at the end and hidden from modversions, so binary-only modules see an unchanged layout */
+	struct mutex ldisc_change_mutex;
+#endif
 };
 
 /* Each of a tty's open files has private_data pointing to tty_file_private */

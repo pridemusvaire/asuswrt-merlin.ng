@@ -1379,6 +1379,7 @@ ctnetlink_create_conntrack(struct net *net, u16 zone,
 	}
 
 	add_timer(&ct->timeout);
+	nf_conntrack_get(&ct->ct_general);
 	nf_conntrack_hash_insert(ct);
 	rcu_read_unlock();
 
@@ -1431,6 +1432,11 @@ ctnetlink_new_conntrack(struct sock *ctnl, struct sk_buff *skb,
 		if (nlh->nlmsg_flags & NLM_F_CREATE) {
 			struct nf_conn *ct;
 			enum ip_conntrack_events events;
+
+			if (!cda[CTA_TUPLE_ORIG] || !cda[CTA_TUPLE_REPLY]) {
+				err = -EINVAL;
+				goto out_unlock;
+			}
 
 			ct = ctnetlink_create_conntrack(net, zone, cda, &otuple,
 							&rtuple, u3);

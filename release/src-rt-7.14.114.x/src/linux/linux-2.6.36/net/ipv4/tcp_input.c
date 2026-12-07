@@ -65,6 +65,8 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/module.h>
+#include <linux/random.h>
+#include <linux/spinlock.h>
 #include <linux/sysctl.h>
 #include <linux/kernel.h>
 #include <net/dst.h>
@@ -101,6 +103,12 @@ int sysctl_tcp_thin_dupack __read_mostly;
 
 int sysctl_tcp_moderate_rcvbuf __read_mostly = 1;
 int sysctl_tcp_abc __read_mostly;
+int sysctl_tcp_challenge_ack_limit __read_mostly = 1000;
+
+static DEFINE_SPINLOCK(tcp_challenge_ack_lock);
+static unsigned long tcp_challenge_ack_reset;
+static u32 tcp_challenge_ack_count;
+static u32 tcp_challenge_ack_budget;
 
 #define FLAG_DATA		0x01 /* Incoming frame contained data.		*/
 #define FLAG_WIN_UPDATE		0x02 /* Incoming ACK was a window update.	*/
@@ -2525,8 +2533,7 @@ static void tcp_mark_head_lost(struct sock *sk, int packets)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct sk_buff *skb;
-	int cnt, oldcnt;
-	int err;
+	int cnt, oldcnt, lost;
 	unsigned int mss;
 
 	if (packets == 0)
@@ -2559,12 +2566,14 @@ static void tcp_mark_head_lost(struct sock *sk, int packets)
 
 		if (cnt > packets) {
 			if ((tcp_is_sack(tp) && !tcp_is_fack(tp)) ||
+			    (TCP_SKB_CB(skb)->sacked & TCPCB_SACKED_ACKED) ||
 			    (oldcnt >= packets))
 				break;
 
 			mss = skb_shinfo(skb)->gso_size;
-			err = tcp_fragment(sk, skb, (packets - oldcnt) * mss, mss);
-			if (err < 0)
+			lost = (packets - oldcnt) * mss;
+			if (lost < skb->len &&
+			    tcp_fragment(sk, skb, lost, mss) < 0)
 				break;
 			cnt = packets;
 		}
@@ -3627,6 +3636,33 @@ static int tcp_process_frto(struct sock *sk, int flag)
 	return 0;
 }
 
+static void tcp_send_challenge_ack(struct sock *sk)
+{
+	unsigned long flags;
+	int limit;
+	int send_ack = 0;
+
+	limit = sysctl_tcp_challenge_ack_limit;
+	if (limit <= 0)
+		return;
+
+	spin_lock_irqsave(&tcp_challenge_ack_lock, flags);
+	if (time_after_eq(jiffies, tcp_challenge_ack_reset)) {
+		tcp_challenge_ack_reset = jiffies + HZ;
+		tcp_challenge_ack_count = 0;
+		tcp_challenge_ack_budget = max_t(u32, 1, limit / 2) +
+			net_random() % limit;
+	}
+	if (tcp_challenge_ack_count < tcp_challenge_ack_budget) {
+		tcp_challenge_ack_count++;
+		send_ack = 1;
+	}
+	spin_unlock_irqrestore(&tcp_challenge_ack_lock, flags);
+
+	if (send_ack)
+		tcp_send_ack(sk);
+}
+
 /* This routine deals with incoming acks, but not outgoing ones. */
 static int BCMFASTPATH_HOST tcp_ack(struct sock *sk, struct sk_buff *skb, int flag)
 {
@@ -3639,6 +3675,9 @@ static int BCMFASTPATH_HOST tcp_ack(struct sock *sk, struct sk_buff *skb, int fl
 	u32 prior_fackets;
 	int prior_packets;
 	int frto_cwnd = 0;
+
+	if (before(ack, prior_snd_una - tp->max_window))
+		goto invalid_ack;
 
 	/* If the ack is older than previous acks
 	 * then we can probably ignore it.
@@ -4725,6 +4764,7 @@ static void tcp_collapse_ofo_queue(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct sk_buff *skb = skb_peek(&tp->out_of_order_queue);
 	struct sk_buff *head;
+	u32 range_truesize, sum_tiny = 0;
 	u32 start, end;
 
 	if (skb == NULL)
@@ -4732,6 +4772,7 @@ static void tcp_collapse_ofo_queue(struct sock *sk)
 
 	start = TCP_SKB_CB(skb)->seq;
 	end = TCP_SKB_CB(skb)->end_seq;
+	range_truesize = skb->truesize;
 	head = skb;
 
 	for (;;) {
@@ -4746,15 +4787,24 @@ static void tcp_collapse_ofo_queue(struct sock *sk)
 		if (!skb ||
 		    after(TCP_SKB_CB(skb)->seq, end) ||
 		    before(TCP_SKB_CB(skb)->end_seq, start)) {
-			tcp_collapse(sk, &tp->out_of_order_queue,
-				     head, skb, start, end);
+			if (range_truesize != head->truesize ||
+			    end - start >= SKB_WITH_OVERHEAD(SK_MEM_QUANTUM)) {
+				tcp_collapse(sk, &tp->out_of_order_queue,
+					     head, skb, start, end);
+			} else {
+				sum_tiny += range_truesize;
+				if (sum_tiny > (sk->sk_rcvbuf >> 3))
+					return;
+			}
 			head = skb;
 			if (!skb)
 				break;
 			/* Start new segment */
 			start = TCP_SKB_CB(skb)->seq;
 			end = TCP_SKB_CB(skb)->end_seq;
+			range_truesize = skb->truesize;
 		} else {
+			range_truesize += skb->truesize;
 			if (before(TCP_SKB_CB(skb)->seq, start))
 				start = TCP_SKB_CB(skb)->seq;
 			if (after(TCP_SKB_CB(skb)->end_seq, end))
@@ -4770,21 +4820,46 @@ static void tcp_collapse_ofo_queue(struct sock *sk)
 static int tcp_prune_ofo_queue(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
+	struct sk_buff *skb;
+	unsigned int goal;
 	int res = 0;
 
 	if (!skb_queue_empty(&tp->out_of_order_queue)) {
 		NET_INC_STATS_BH(sock_net(sk), LINUX_MIB_OFOPRUNED);
-		__skb_queue_purge(&tp->out_of_order_queue);
+		goal = sk->sk_rcvbuf >> 3;
+		skb = skb_peek_tail(&tp->out_of_order_queue);
+		while (skb) {
+			struct sk_buff *prev = NULL;
+
+			if (!skb_queue_is_first(&tp->out_of_order_queue, skb))
+				prev = skb_queue_prev(&tp->out_of_order_queue, skb);
+
+			if (skb->truesize >= goal)
+				goal = 0;
+			else
+				goal -= skb->truesize;
+
+			__skb_unlink(skb, &tp->out_of_order_queue);
+			__kfree_skb(skb);
+			res = 1;
+
+			if (!prev || goal == 0) {
+				sk_mem_reclaim(sk);
+				if (atomic_read(&sk->sk_rmem_alloc) <= sk->sk_rcvbuf &&
+				    !tcp_memory_pressure)
+					break;
+				goal = sk->sk_rcvbuf >> 3;
+			}
+			skb = prev;
+		}
 
 		/* Reset SACK state.  A conforming SACK implementation will
 		 * do the same at a timeout based retransmit.  When a connection
 		 * is in a sad state like this, we care only about integrity
 		 * of the connection not performance.
 		 */
-		if (tp->rx_opt.sack_ok)
+		if (res && tp->rx_opt.sack_ok)
 			tcp_sack_reset(&tp->rx_opt);
-		sk_mem_reclaim(sk);
-		res = 1;
 	}
 	return res;
 }
@@ -5189,25 +5264,26 @@ static int tcp_validate_incoming(struct sock *sk, struct sk_buff *skb,
 
 	/* Step 2: check RST bit */
 	if (th->rst) {
-		tcp_reset(sk);
+		if (TCP_SKB_CB(skb)->seq == tp->rcv_nxt)
+			tcp_reset(sk);
+		else
+			tcp_send_challenge_ack(sk);
 		goto discard;
 	}
-
-	/* ts_recent update must be made after we are sure that the packet
-	 * is in window.
-	 */
-	tcp_replace_ts_recent(tp, TCP_SKB_CB(skb)->seq);
 
 	/* step 3: check security and precedence [ignored] */
 
 	/* step 4: Check for a SYN in window. */
-	if (th->syn && !before(TCP_SKB_CB(skb)->seq, tp->rcv_nxt)) {
+	if (th->syn) {
 		if (syn_inerr)
 			TCP_INC_STATS_BH(sock_net(sk), TCP_MIB_INERRS);
 		NET_INC_STATS_BH(sock_net(sk), LINUX_MIB_TCPABORTONSYN);
-		tcp_reset(sk);
-		return -1;
+		tcp_send_challenge_ack(sk);
+		goto discard;
 	}
+
+	/* Update ts_recent only for segments accepted past the SYN check. */
+	tcp_replace_ts_recent(tp, TCP_SKB_CB(skb)->seq);
 
 	return 1;
 
@@ -5261,6 +5337,9 @@ int BCMFASTPATH_HOST tcp_rcv_established(struct sock *sk, struct sk_buff *skb,
 	 */
 
 	tp->rx_opt.saw_tstamp = 0;
+	if (th->ack && before(TCP_SKB_CB(skb)->ack_seq,
+			     tp->snd_una - tp->max_window))
+		goto discard;
 
 	/*	pred_flags is 0xS?10 << 16 + snd_wnd
 	 *	if header_prediction is to be made

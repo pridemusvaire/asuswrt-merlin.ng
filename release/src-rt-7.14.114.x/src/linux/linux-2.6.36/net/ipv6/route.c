@@ -73,6 +73,68 @@
 #endif
 
 #define CLONE_OFFLINK_ROUTE 0
+#define IPV6_RA_ROUTE_LIMIT 64
+static DEFINE_SPINLOCK(ip6_pmtu_cache_lock);
+static unsigned int ip6_pmtu_cache_pending;
+static DEFINE_SPINLOCK(ip6_ra_route_lock);
+
+static int ip6_pmtu_cache_reserve(struct net *net)
+{
+	int reserved = 0;
+	int max_size = net->ipv6.sysctl.ip6_rt_max_size;
+
+	spin_lock_bh(&ip6_pmtu_cache_lock);
+	if (max_size > 0 &&
+	    atomic_read(&net->ipv6.ip6_dst_ops.entries) +
+	    ip6_pmtu_cache_pending < max_size) {
+		ip6_pmtu_cache_pending++;
+		reserved = 1;
+	}
+	spin_unlock_bh(&ip6_pmtu_cache_lock);
+	return reserved;
+}
+
+static void ip6_pmtu_cache_release(void)
+{
+	spin_lock_bh(&ip6_pmtu_cache_lock);
+	ip6_pmtu_cache_pending--;
+	spin_unlock_bh(&ip6_pmtu_cache_lock);
+}
+
+int ip6_route_add_ra(struct fib6_config *cfg)
+{
+	struct net *net = cfg->fc_nlinfo.nl_net;
+	struct net_device *dev;
+	struct inet6_dev *idev;
+	u32 route_flag = cfg->fc_flags & (RTF_PREFIX_RT | RTF_DEFAULT);
+	int route_count;
+	int err;
+
+	if (!(cfg->fc_flags & RTF_ADDRCONF) ||
+	    (route_flag != RTF_PREFIX_RT && route_flag != RTF_DEFAULT))
+		return -EINVAL;
+
+	dev = dev_get_by_index(net, cfg->fc_ifindex);
+	if (!dev)
+		return -ENODEV;
+	idev = in6_dev_get(dev);
+	dev_put(dev);
+	if (!idev)
+		return -ENODEV;
+
+	spin_lock_bh(&ip6_ra_route_lock);
+	route_count = atomic_read(&idev->ra_route_count);
+	if (route_count >= IPV6_RA_ROUTE_LIMIT) {
+		err = -ENOSPC;
+		goto out;
+	}
+
+	err = ip6_route_add(cfg);
+out:
+	spin_unlock_bh(&ip6_ra_route_lock);
+	in6_dev_put(idev);
+	return err;
+}
 
 static struct rt6_info * ip6_rt_copy(struct rt6_info *ort);
 static struct dst_entry	*ip6_dst_check(struct dst_entry *dst, u32 cookie);
@@ -702,6 +764,7 @@ static struct rt6_info *ip6_pol_route(struct net *net, struct fib6_table *table,
 	int strict = 0;
 	int attempts = 3;
 	int err;
+	int cache_route = 1;
 	int reachable = net->ipv6.devconf_all->forwarding ? 0 : RT6_LOOKUP_F_REACHABLE;
 
 	strict |= flags & RT6_LOOKUP_F_IFACE;
@@ -723,9 +786,11 @@ restart:
 	dst_hold(&rt->dst);
 	read_unlock_bh(&table->tb6_lock);
 
-	if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP))
+	if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP)) {
 		nrt = rt6_alloc_cow(rt, &fl->fl6_dst, &fl->fl6_src);
-	else {
+		if (flags & RT6_LOOKUP_F_INPUT)
+			cache_route = 0;
+	} else {
 #if CLONE_OFFLINK_ROUTE
 		nrt = rt6_alloc_clone(rt, &fl->fl6_dst);
 #else
@@ -738,6 +803,10 @@ restart:
 
 	dst_hold(&rt->dst);
 	if (nrt) {
+		if (!cache_route) {
+			nrt->dst.flags |= DST_EPHEMERAL | DST_NOHASH;
+			goto out2;
+		}
 		err = ip6_ins_rt(nrt);
 		if (!err)
 			goto out2;
@@ -777,7 +846,7 @@ void ip6_route_input(struct sk_buff *skb)
 {
 	struct ipv6hdr *iph = ipv6_hdr(skb);
 	struct net *net = dev_net(skb->dev);
-	int flags = RT6_LOOKUP_F_HAS_SADDR;
+	int flags = RT6_LOOKUP_F_HAS_SADDR | RT6_LOOKUP_F_INPUT;
 	struct flowi fl = {
 		.iif = skb->dev->ifindex,
 		.nl_u = {
@@ -921,7 +990,6 @@ static void ip6_rt_update_pmtu(struct dst_entry *dst, u32 mtu)
 		rt6->rt6i_flags |= RTF_MODIFIED;
 		if (mtu < IPV6_MIN_MTU) {
 			mtu = IPV6_MIN_MTU;
-			dst->metrics[RTAX_FEATURES-1] |= RTAX_FEATURE_ALLFRAG;
 		}
 		dst->metrics[RTAX_MTU-1] = mtu;
 		call_netevent_notifiers(NETEVENT_PMTU_UPDATE, dst);
@@ -1047,23 +1115,21 @@ static int ip6_dst_gc(struct dst_ops *ops)
 	unsigned long now = jiffies;
 	struct net *net = container_of(ops, struct net, ipv6.ip6_dst_ops);
 	int rt_min_interval = net->ipv6.sysctl.ip6_rt_gc_min_interval;
-	int rt_max_size = net->ipv6.sysctl.ip6_rt_max_size;
 	int rt_elasticity = net->ipv6.sysctl.ip6_rt_gc_elasticity;
 	int rt_gc_timeout = net->ipv6.sysctl.ip6_rt_gc_timeout;
 	unsigned long rt_last_gc = net->ipv6.ip6_rt_last_gc;
 
-	if (time_after(rt_last_gc + rt_min_interval, now) &&
-	    atomic_read(&ops->entries) <= rt_max_size)
+	if (time_after(rt_last_gc + rt_min_interval, now))
 		goto out;
 
 	net->ipv6.ip6_rt_gc_expire++;
-	fib6_run_gc(net->ipv6.ip6_rt_gc_expire, net);
+	fib6_run_gc(net->ipv6.ip6_rt_gc_expire, net, 1);
 	net->ipv6.ip6_rt_last_gc = now;
 	if (atomic_read(&ops->entries) < ops->gc_thresh)
 		net->ipv6.ip6_rt_gc_expire = rt_gc_timeout>>1;
 out:
 	net->ipv6.ip6_rt_gc_expire -= net->ipv6.ip6_rt_gc_expire>>rt_elasticity;
-	return (atomic_read(&ops->entries) > rt_max_size);
+	return 0;
 }
 
 /* Clean host part of a prefix. Not necessary in radix tree,
@@ -1553,7 +1619,6 @@ static void rt6_do_pmtu_disc(struct in6_addr *daddr, struct in6_addr *saddr,
 			     struct net *net, u32 pmtu, int ifindex)
 {
 	struct rt6_info *rt, *nrt;
-	int allfrag = 0;
 
 	rt = rt6_lookup(net, daddr, saddr, ifindex, 0);
 	if (rt == NULL)
@@ -1563,14 +1628,7 @@ static void rt6_do_pmtu_disc(struct in6_addr *daddr, struct in6_addr *saddr,
 		goto out;
 
 	if (pmtu < IPV6_MIN_MTU) {
-		/*
-		 * According to RFC2460, PMTU is set to the IPv6 Minimum Link
-		 * MTU (1280) and a fragment header should always be included
-		 * after a node receiving Too Big message reporting PMTU is
-		 * less than the IPv6 Minimum Link MTU.
-		 */
 		pmtu = IPV6_MIN_MTU;
-		allfrag = 1;
 	}
 
 	/* New mtu received -> path was valid.
@@ -1586,8 +1644,6 @@ static void rt6_do_pmtu_disc(struct in6_addr *daddr, struct in6_addr *saddr,
 	 */
 	if (rt->rt6i_flags & RTF_CACHE) {
 		rt->dst.metrics[RTAX_MTU-1] = pmtu;
-		if (allfrag)
-			rt->dst.metrics[RTAX_FEATURES-1] |= RTAX_FEATURE_ALLFRAG;
 		dst_set_expires(&rt->dst, net->ipv6.sysctl.ip6_rt_mtu_expires);
 		rt->rt6i_flags |= RTF_MODIFIED|RTF_EXPIRES;
 		goto out;
@@ -1598,15 +1654,17 @@ static void rt6_do_pmtu_disc(struct in6_addr *daddr, struct in6_addr *saddr,
 	   1. It is connected route. Action: COW
 	   2. It is gatewayed route or NONEXTHOP route. Action: clone it.
 	 */
+	if (!ip6_pmtu_cache_reserve(net))
+		goto out;
+
 	if (!rt->rt6i_nexthop && !(rt->rt6i_flags & RTF_NONEXTHOP))
 		nrt = rt6_alloc_cow(rt, daddr, saddr);
 	else
 		nrt = rt6_alloc_clone(rt, daddr);
+	ip6_pmtu_cache_release();
 
 	if (nrt) {
 		nrt->dst.metrics[RTAX_MTU-1] = pmtu;
-		if (allfrag)
-			nrt->dst.metrics[RTAX_FEATURES-1] |= RTAX_FEATURE_ALLFRAG;
 
 		/* According to RFC 1981, detecting PMTU increase shouldn't be
 		 * happened within 5 mins, the recommended timer is 10 mins.
@@ -1783,7 +1841,7 @@ struct rt6_info *rt6_add_dflt_router(struct in6_addr *gwaddr,
 
 	ipv6_addr_copy(&cfg.fc_gateway, gwaddr);
 
-	ip6_route_add(&cfg);
+	ip6_route_add_ra(&cfg);
 
 	return rt6_get_dflt_router(gwaddr, dev);
 }
@@ -2539,7 +2597,7 @@ int ipv6_sysctl_rtcache_flush(ctl_table *ctl, int write,
 	int delay = net->ipv6.sysctl.flush_delay;
 	if (write) {
 		proc_dointvec(ctl, write, buffer, lenp, ppos);
-		fib6_run_gc(delay <= 0 ? ~0UL : (unsigned long)delay, net);
+		fib6_run_gc(delay <= 0 ? ~0UL : (unsigned long)delay, net, 0);
 		return 0;
 	} else
 		return -EINVAL;
