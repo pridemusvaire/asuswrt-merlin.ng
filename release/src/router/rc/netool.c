@@ -384,11 +384,16 @@ static int do_netstat(void *rInfo)
 static int do_netstat_nat(void *rInfo)
 {
 	char options[16];
+	char *nat_options;
 	char *argv[12];
 	int count = 0;
 	REQUEST_INFO_T *req = rInfo;
 	argv[count++] = "netstat-nat";
-	snprintf(options, sizeof(options), "%s", get_netstat_nat_option(req->netst));
+	nat_options = get_netstat_nat_option(req->netst);
+	if (*nat_options)
+		snprintf(options, sizeof(options), "-%s", nat_options);
+	else
+		options[0] = '\0';
 	if (*options)
 		argv[count++] = options;
 	if (*req->sort) {

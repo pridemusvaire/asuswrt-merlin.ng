@@ -3314,6 +3314,12 @@ int watchdog_heartbeat_dir_is_secure(void)
 	return result;
 }
 
+static void watchdog_heartbeat_dir_prepare(void)
+{
+	if (mkdir(WATCHDOG_HEARTBEAT_DIRECTORY, 0700) == 0)
+		chmod(WATCHDOG_HEARTBEAT_DIRECTORY, 0700);
+}
+
 void btn_check(void)
 {
 #ifdef RTCONFIG_WIFI_SON
@@ -3321,6 +3327,7 @@ void btn_check(void)
 	char *argv[]={"/sbin/delay_exec","4","rc rc_service restart_allnet",NULL};
 #endif
 
+	watchdog_heartbeat_dir_prepare();
 	if (watchdog_heartbeat_dir_is_secure())
 		eval("touch", WATCHDOG_HEARTBEAT_FILE);
 

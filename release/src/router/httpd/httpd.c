@@ -1630,7 +1630,8 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
 	httpd_response_deadline_start();
 	token_generated = httpd_gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie)) == 0;
 	if (token_generated)
-		browser_session_register(asus_token, fromapp, 0);
+		browser_session_register(asus_token, fromapp,
+				fromapp == 0 && http_login_check() == 2);
 	else
 		logmessage("httpd", "Unable to generate session token");
 
@@ -2684,6 +2685,8 @@ handle_request(void)
 			if(login_state==3 && !fromapp) { // few pages can be shown even someone else login
 				 if(handler->auth || (!strncmp(file, "Main_Login.asp", 14) && login_error_status != 9) || mime_exception&MIME_EXCEPTION_NOPASS)
 				{
+					if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+						while (cl--) (void)fgetc(conn_fp);
 					send_login_page(fromapp, NOLOGIN, NULL, NULL, 0, NOLOGINTRY);
 					return;
 				}
@@ -2721,6 +2724,8 @@ handle_request(void)
 					auth_result = auth_check(url, file, cookies, fromapp, &add_try);
 					if (auth_result != 0)
 					{
+						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+							while (cl--) (void)fgetc(conn_fp);
 						send_login_page(fromapp, auth_result, url, file, auth_check_dt, add_try);
 						return;
 					}
@@ -2766,6 +2771,8 @@ handle_request(void)
 				if(do_referer&CHECK_REFERER){
 					referer_result = check_noauth_referrer(referer, fromapp);
 					if(referer_result != 0){
+						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+							while (cl--) (void)fgetc(conn_fp);
 						send_login_page(fromapp, referer_result, NULL, NULL, 0, NOLOGINTRY);
 						//if(!fromapp) http_logout(&login_uip_tmp, cookies);
 						return;
@@ -4018,6 +4025,13 @@ reload_cert:
 						goto reset;
 					}
 					item->deadline = uptime() + MAX_CONN_TIMEOUT;
+
+					/* The handshake is done; drop the request deadline so it
+					 * cannot fire while this connection waits in select(). */
+					request_timed_out = httpd_request_deadline_stop();
+					request_deadline_started = 0;
+					if (request_timed_out)
+						goto reset;
 
 					/* Back to active connections, skipping it for this pass */
 					FD_CLR(item->fd, &rfds);

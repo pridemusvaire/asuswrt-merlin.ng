@@ -189,8 +189,28 @@ static int ipv4_rule_is_local(const char *destination, const char *lan_ip,
 	return 0;
 }
 
-static void write_ipv4_inbound_rules(FILE *fp, const char *wan_if,
-		const char *lan_ip, const char *chain, const char *logaccept)
+static void write_ipv4_inbound_rule(FILE *fp, const char *chain, const char *ifname,
+		const char *source_rule, const char *destination_rule,
+		const char *protocol, const char *ports, const char *logaccept)
+{
+	char *port_list, *port_cursor, *port;
+
+	port_list = port_cursor = strdup(ports);
+	while (port_list && (port = strsep(&port_cursor, ",")) != NULL) {
+		if (strcmp(protocol, "TCP") == 0 || strcmp(protocol, "BOTH") == 0)
+			fprintf(fp, "-A %s -i %s -m state --state NEW -p tcp -m tcp %s %s --dport %s -j %s\n", chain, ifname, source_rule, destination_rule, port, logaccept);
+		if (strcmp(protocol, "UDP") == 0 || strcmp(protocol, "BOTH") == 0)
+			fprintf(fp, "-A %s -i %s -m state --state NEW -p udp -m udp %s %s --dport %s -j %s\n", chain, ifname, source_rule, destination_rule, port, logaccept);
+		if (strcmp(protocol, "OTHER") == 0) {
+			char *number = strsep(&port, ":");
+			fprintf(fp, "-A %s -i %s -p %s %s %s -j %s\n", chain, ifname, number, source_rule, destination_rule, logaccept);
+		}
+	}
+	free(port_list);
+}
+
+static void write_ipv4_inbound_rules(FILE *fp, const char *lan_ip,
+		const char *chain, const char *logaccept)
 {
 	struct ifaddrs *addresses = NULL;
 	char *rules, *cursor, *rule;
@@ -202,31 +222,31 @@ static void write_ipv4_inbound_rules(FILE *fp, const char *wan_if,
 	rules = cursor = strdup(nvram_safe_get("ipv4_fw_rulelist"));
 	while (cursor && (rule = strsep(&cursor, "<")) != NULL) {
 		char *description, *source, *destination, *ports, *protocol, *interface;
-		char *port_list, *port_cursor, *port;
 		char source_rule[64], destination_rule[64];
-		const char *ifname;
 		int fields = vstrsep(rule, ">", &description, &source, &destination,
 				&ports, &protocol, &interface);
+		int unit;
 
 		if (fields < 5)
 			continue;
 		if ((strcmp(chain, "INPUT") == 0) != ipv4_rule_is_local(destination, lan_ip, addresses))
 			continue;
-		ifname = (fields >= 6 && interface && interface[0]) ? interface : wan_if;
 		snprintf(source_rule, sizeof(source_rule), source[0] ? "-s %s" : "%s", source);
 		snprintf(destination_rule, sizeof(destination_rule), destination[0] ? "-d %s" : "%s", destination);
-		port_list = port_cursor = strdup(ports);
-		while (port_list && (port = strsep(&port_cursor, ",")) != NULL) {
-			if (strcmp(protocol, "TCP") == 0 || strcmp(protocol, "BOTH") == 0)
-				fprintf(fp, "-A %s -i %s -m state --state NEW -p tcp -m tcp %s %s --dport %s -j %s\n", chain, ifname, source_rule, destination_rule, port, logaccept);
-			if (strcmp(protocol, "UDP") == 0 || strcmp(protocol, "BOTH") == 0)
-				fprintf(fp, "-A %s -i %s -m state --state NEW -p udp -m udp %s %s --dport %s -j %s\n", chain, ifname, source_rule, destination_rule, port, logaccept);
-			if (strcmp(protocol, "OTHER") == 0) {
-				char *number = strsep(&port, ":");
-				fprintf(fp, "-A %s -i %s -p %s %s %s -j %s\n", chain, ifname, number, source_rule, destination_rule, logaccept);
-			}
+		if (fields >= 6 && interface && interface[0]) {
+			write_ipv4_inbound_rule(fp, chain, interface, source_rule,
+					destination_rule, protocol, ports, logaccept);
+			continue;
 		}
-		free(port_list);
+		/* No interface selected: apply the rule to every connected WAN,
+		 * never to an uninitialized or stale interface name. */
+		for (unit = WAN_UNIT_FIRST; unit < WAN_UNIT_MAX; ++unit) {
+			const char *ifname = get_wan_ifname(unit);
+
+			if (is_wan_connect(unit) && ifname && *ifname)
+				write_ipv4_inbound_rule(fp, chain, ifname, source_rule,
+						destination_rule, protocol, ports, logaccept);
+		}
 	}
 	free(rules);
 	if (addresses)
@@ -5227,40 +5247,8 @@ TRACE_PT("write wl filter\n");
 #endif
 
 	// IPv4 inbound rules (allowed WAN-to-LAN traffic)
-	if (nvram_get_int("fw_enable_x")) {
-		char *nv4, *nvp4, *b4;
-		nv4 = nvp4 = strdup(nvram_safe_get("ipv4_fw_rulelist"));
-		while (nvp4 && (b4 = strsep(&nvp4, "<")) != NULL) {
-			char *desc4, *srcip4, *dstip4, *port4, *proto4, *iface4;
-			char *portv4, *portp4, *dstports4;
-			char srciprule4[64], dstiprule4[64];
-			int nfields4 = vstrsep(b4, ">", &desc4, &srcip4, &dstip4, &port4, &proto4, &iface4);
-			if (nfields4 < 5)
-				continue;
-			const char *ifname4 = (nfields4 >= 6 && iface4 && iface4[0] != '\0') ? iface4 : wan_if;
-			if (srcip4[0] != '\0')
-				snprintf(srciprule4, sizeof(srciprule4), "-s %s", srcip4);
-			else
-				srciprule4[0] = '\0';
-			if (dstip4[0] != '\0')
-				snprintf(dstiprule4, sizeof(dstiprule4), "-d %s", dstip4);
-			else
-				dstiprule4[0] = '\0';
-			portp4 = portv4 = strdup(port4);
-			while (portv4 && (dstports4 = strsep(&portp4, ",")) != NULL) {
-				if (strcmp(proto4, "TCP") == 0 || strcmp(proto4, "BOTH") == 0)
-					fprintf(fp, "-A FORWARD -i %s -m state --state NEW -p tcp -m tcp %s %s --dport %s -j %s\n", ifname4, srciprule4, dstiprule4, dstports4, logaccept);
-				if (strcmp(proto4, "UDP") == 0 || strcmp(proto4, "BOTH") == 0)
-					fprintf(fp, "-A FORWARD -i %s -m state --state NEW -p udp -m udp %s %s --dport %s -j %s\n", ifname4, srciprule4, dstiprule4, dstports4, logaccept);
-				if (strcmp(proto4, "OTHER") == 0) {
-					char *protono4 = strsep(&dstports4, ":");
-					fprintf(fp, "-A FORWARD -i %s -p %s %s %s -j %s\n", ifname4, protono4, srciprule4, dstiprule4, logaccept);
-				}
-			}
-			free(portv4);
-		}
-		free(nv4);
-	}
+	write_ipv4_inbound_rules(fp, lan_ip, "INPUT", logaccept);
+	write_ipv4_inbound_rules(fp, lan_ip, "FORWARD", logaccept);
 
 	// Default rule
 	if (nvram_get_int("fw_enable_x"))
@@ -6761,40 +6749,8 @@ TRACE_PT("write wl filter\n");
 #endif
 
 	// IPv4 inbound rules (allowed WAN-to-LAN traffic)
-	if (nvram_get_int("fw_enable_x")) {
-		char *nv4, *nvp4, *b4;
-		nv4 = nvp4 = strdup(nvram_safe_get("ipv4_fw_rulelist"));
-		while (nvp4 && (b4 = strsep(&nvp4, "<")) != NULL) {
-			char *desc4, *srcip4, *dstip4, *port4, *proto4, *iface4;
-			char *portv4, *portp4, *dstports4;
-			char srciprule4[64], dstiprule4[64];
-			int nfields4 = vstrsep(b4, ">", &desc4, &srcip4, &dstip4, &port4, &proto4, &iface4);
-			if (nfields4 < 5)
-				continue;
-			const char *ifname4 = (nfields4 >= 6 && iface4 && iface4[0] != '\0') ? iface4 : wan_if;
-			if (srcip4[0] != '\0')
-				snprintf(srciprule4, sizeof(srciprule4), "-s %s", srcip4);
-			else
-				srciprule4[0] = '\0';
-			if (dstip4[0] != '\0')
-				snprintf(dstiprule4, sizeof(dstiprule4), "-d %s", dstip4);
-			else
-				dstiprule4[0] = '\0';
-			portp4 = portv4 = strdup(port4);
-			while (portv4 && (dstports4 = strsep(&portp4, ",")) != NULL) {
-				if (strcmp(proto4, "TCP") == 0 || strcmp(proto4, "BOTH") == 0)
-					fprintf(fp, "-A FORWARD -i %s -m state --state NEW -p tcp -m tcp %s %s --dport %s -j %s\n", ifname4, srciprule4, dstiprule4, dstports4, logaccept);
-				if (strcmp(proto4, "UDP") == 0 || strcmp(proto4, "BOTH") == 0)
-					fprintf(fp, "-A FORWARD -i %s -m state --state NEW -p udp -m udp %s %s --dport %s -j %s\n", ifname4, srciprule4, dstiprule4, dstports4, logaccept);
-				if (strcmp(proto4, "OTHER") == 0) {
-					char *protono4 = strsep(&dstports4, ":");
-					fprintf(fp, "-A FORWARD -i %s -p %s %s %s -j %s\n", ifname4, protono4, srciprule4, dstiprule4, logaccept);
-				}
-			}
-			free(portv4);
-		}
-		free(nv4);
-	}
+	write_ipv4_inbound_rules(fp, lan_ip, "INPUT", logaccept);
+	write_ipv4_inbound_rules(fp, lan_ip, "FORWARD", logaccept);
 
 	// Default rule
 	if (nvram_get_int("fw_enable_x"))

@@ -557,6 +557,11 @@ get_redirect_rule_counts(const char * iaddr, int * total, int * per_client)
 #endif
 		{
 			target = (void *)e + e->target_offset;
+			if (e->target_offset + sizeof(struct ipt_entry_target) > e->next_offset)
+				continue;
+			if (strcmp(target->u.user.name, "DNAT") != 0 ||
+			    (size_t)target->u.target_size < sizeof(*target) + sizeof(struct ip_nat_multi_range))
+				continue;
 			mr = (const struct ip_nat_multi_range *)&target->data[0];
 			(*total)++;
 			if(mr->range[0].min_ip == address.s_addr)

@@ -19760,6 +19760,9 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 		}
 
 		gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie));
+		/* Mark the token we just handed the browser as authenticated, so
+		 * logout and cross-IP login timeout can act on it. */
+		browser_session_register(asus_token, fromapp_flag != 0, 1);
 
 		websWrite(wp,"Set-Cookie: %s\r\n",token_cookie);
 		websWrite(wp,"Connection: close\r\n" );
