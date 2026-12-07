@@ -4589,6 +4589,18 @@ frr/stamp-h1: ncurses-6.0 json-c readline-8.1 $(FRR_LIBYANG_DEP) libcap libcap-n
 	@mkdir -p $(dir $@)
 	@touch $@
 
+quagga/stamp-h1:
+	@cd quagga && \
+	CC=$(CC) AR=$(AR) RANLIB=$(RANLIB) LD=$(LD) \
+	CFLAGS="$(CFLAGS) -Os -Wall -ffunction-sections -fdata-sections -fPIC" \
+	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections" \
+	$(CONFIGURE) --prefix=/usr --sysconfdir=/etc --enable-shared --disable-static \
+	--disable-ripngd --disable-ospfd --disable-doc --disable-ospfclient \
+	--disable-ospf6d --disable-bgpd --disable-bgp-announce --disable-babeld \
+	--disable-silent-rules \
+	--disable-isisd
+	@touch $@
+
 quagga: quagga/stamp-h1
 	@$(MAKE) -C quagga CC=$(CC) AR=$(AR) RANLIB=$(RANLIB) LD=$(LD) $(PARALLEL_BUILD)
 
