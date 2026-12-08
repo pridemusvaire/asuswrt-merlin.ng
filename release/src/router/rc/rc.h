@@ -15,15 +15,14 @@
 #ifndef __RC_H__
 #define __RC_H__
 
-/* The 2011 uclibc toolchain predates these; the hardened rc code needs them. */
-#ifndef O_DIRECTORY
-#define O_DIRECTORY	00200000
-#endif
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW	00400000
-#endif
-
+/* O_DIRECTORY and O_NOFOLLOW are architecture specific (the x86 values mean
+ * O_DIRECT and O_LARGEFILE on ARM) and the 2011 uclibc headers define them
+ * only under _GNU_SOURCE. Never substitute a value here: a file that includes
+ * a system header before rc.h must define _GNU_SOURCE first, or it fails to
+ * compile instead of silently losing its symlink protection. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <rtconfig.h>
 #include <stdio.h>

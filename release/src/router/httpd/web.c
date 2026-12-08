@@ -19759,12 +19759,18 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 			//nvram_commit();
 		}
 
-		gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie));
-		/* Mark the token we just handed the browser as authenticated, so
-		 * logout and cross-IP login timeout can act on it. */
-		browser_session_register(asus_token, fromapp_flag != 0, 1);
+		if (httpd_gen_asus_token_cookie(asus_token, sizeof(asus_token), token_cookie, sizeof(token_cookie)) != 0) {
+			logmessage("httpd", "Unable to generate session token");
+			websWrite(wp, "Connection: close\r\n\r\n");
+			if (fromapp_flag != 0)
+				websWrite(wp, "{\n\"error\":\"session_token_generation_failed\"\n}\n");
+			else
+				websWrite(wp, "<HTML><BODY>Unable to create a secure session.</BODY></HTML>\n");
+			return 0;
+		}
+		browser_session_register(asus_token, fromapp_flag, 1);
 
-		websWrite(wp,"Set-Cookie: %s\r\n",token_cookie);
+		websWrite(wp,"Set-Cookie: %s; SameSite=Strict\r\n",token_cookie);
 		websWrite(wp,"Connection: close\r\n" );
 		websWrite(wp,"\r\n" );
 		if (fromapp_flag == 0){
@@ -20784,13 +20790,22 @@ do_cleanlog_cgi(char *url, FILE *stream) {
 
 void update_wlan_log(int sig){
 	FILE *fp;
+	struct stat st;
+	int fd;
 
-	if((fp = fopen("/tmp/wlanlog.txt", "w")) != NULL) {
-		ej_wl_status_2g(0, fp, 0, NULL);
-		fclose(fp);
-		sig = 1;
-		nvram_set("fb_wlanlog_done", "1");
+	unlink("/tmp/wlanlog.txt");
+	fd = open("/tmp/wlanlog.txt", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (fp = fdopen(fd, "w")) == NULL) {
+		close(fd);
+		return;
 	}
+	ej_wl_status_2g(0, fp, 0, NULL);
+	fclose(fp);
+	sig = 1;
+	nvram_set("fb_wlanlog_done", "1");
 }
 
 static void

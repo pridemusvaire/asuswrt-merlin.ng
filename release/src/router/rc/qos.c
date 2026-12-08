@@ -21,6 +21,10 @@
 	ex. Traditional qos / bandwidth limiter / Facebook wifi / GeForceNow QoS
 */
 
+/* Before any system header: the toolchain defines O_DIRECTORY/O_NOFOLLOW only under _GNU_SOURCE. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>

@@ -2692,7 +2692,7 @@ main(int argc, char * * argv)
 #ifdef ENABLE_HTTPS
 					              (unsigned short)v.https_port,
 #endif
-				                  current_notify_interval << 1);
+				                  v.notify_interval << 1);
 				memcpy(&lasttimeofday, &timeofday, sizeof(struct timeval));
 				current_notify_interval = gen_current_notify_interval(v.notify_interval);
 				timeout.tv_sec = current_notify_interval;

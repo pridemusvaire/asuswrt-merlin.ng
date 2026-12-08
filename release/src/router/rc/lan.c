@@ -22,6 +22,10 @@
 
 */
 
+/* Before any system header: the toolchain defines O_DIRECTORY/O_NOFOLLOW only under _GNU_SOURCE. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <shared.h>
 #include <rc.h>
 #ifndef UU_INT

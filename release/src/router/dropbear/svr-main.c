@@ -161,15 +161,26 @@ static int ssh_source_key(const struct sockaddr_storage *addr, char *key, size_t
 	return 0;
 }
 
+static int ssh_addr_in_net(const unsigned char *addr, const unsigned char *net,
+		const unsigned char *mask, size_t len) {
+	size_t i;
+	for (i = 0; i < len; i++) {
+		if ((addr[i] ^ net[i]) & mask[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
 
 static int ssh_source_trusted(const struct sockaddr_storage *addr) {
 	const unsigned char *peer = NULL;
 	int family = addr->ss_family;
 	int linklocal = 0;
 	unsigned int scope = 0;
-
-
-
+	const char *lan_ifname;
+	size_t lan_len, len = 4;
+	struct ifaddrs *ifs, *ifa;
+	int lan = 0, other = 0;
 
 	if (family == AF_INET) {
 		peer = (const unsigned char *)&((const struct sockaddr_in *)addr)->sin_addr;
@@ -197,8 +208,44 @@ static int ssh_source_trusted(const struct sockaddr_storage *addr) {
 		return 1;
 	}
 
-	/* This device is an access point: every peer arrives on the LAN bridge. */
-	return 1;
+	lan_ifname = nvram_safe_get("lan_ifname");
+	if (!*lan_ifname) {
+		return 0;
+	}
+	if (linklocal && (!scope || scope != if_nametoindex(lan_ifname))) {
+		return 0;
+	}
+	if (getifaddrs(&ifs) < 0) {
+		return 0;
+	}
+	lan_len = strlen(lan_ifname);
+	for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
+		const unsigned char *net, *mask;
+		if (!ifa->ifa_addr || !ifa->ifa_netmask || ifa->ifa_addr->sa_family != family
+				|| !ifa->ifa_name) {
+			continue;
+		}
+		net = (const unsigned char *)&((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+		mask = (const unsigned char *)&((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
+#ifdef AF_INET6
+		if (family == AF_INET6) {
+			net = ((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr.s6_addr;
+			mask = ((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr.s6_addr;
+			len = 16;
+		}
+#endif
+		if (!ssh_addr_in_net(peer, net, mask, len)) {
+			continue;
+		}
+		if (strncmp(ifa->ifa_name, lan_ifname, lan_len) == 0
+				&& (ifa->ifa_name[lan_len] == '\0' || ifa->ifa_name[lan_len] == ':')) {
+			lan = 1;
+		} else {
+			other = 1;
+		}
+	}
+	freeifaddrs(ifs);
+	return lan && (linklocal || !other);
 }
 
 static int ssh_source_allowed(const char *host, time_t now) {

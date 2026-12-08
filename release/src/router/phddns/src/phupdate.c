@@ -271,21 +271,18 @@ nvram_set("ddns_return_code_chk", "auth_fail");
 			char *pos1 = strchr(pos0 + 1, '>');
 			if (pos1)
 			{
-				size_t host_length = (size_t)(pos1 - (pos0 + 1));
+				size_t hostlen = pos1 - (pos0 + 1);
 				*pos1 = '\0';
-				if (host_length == 0 || host_length >= sizeof(phglobal->szHost) ||
-				    !ValidRedirectHost(pos0 + 1, host_length))
+				if (hostlen < sizeof(phglobal->szHost) &&
+					ValidRedirectHost(pos0 + 1, hostlen))
 				{
-					nvram_set("ddns_return_code", "auth_fail");
-					nvram_set("ddns_return_code_chk", "auth_fail");
-					return errorAuthFailed;
+					memcpy(phglobal->szHost, pos0 + 1, hostlen + 1);
+					phClose(&phglobal->m_tcpsocket);
+					return okRedirecting;
 				}
-				memcpy(phglobal->szHost, pos0 + 1, host_length + 1);
-
-				phClose(&phglobal->m_tcpsocket);
-				return okRedirecting;
 			}
 		}
+		phClose(&phglobal->m_tcpsocket);
 nvram_set("ddns_return_code", "auth_fail");
 nvram_set("ddns_return_code_chk", "auth_fail");
 		return errorAuthFailed;
