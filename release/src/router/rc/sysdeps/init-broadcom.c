@@ -11,6 +11,7 @@
 */
 
 #include "rc.h"
+#include "acs_guard.h"
 #include "shared.h"
 #include "version.h"
 #include "interface.h"
@@ -3597,13 +3598,9 @@ void init_switch()
 #ifdef RTCONFIG_SHP
 	if (nvram_get_int("qos_enable") == 1 || nvram_get_int("lfp_disable_force")) {
 		nvram_set("lfp_disable", "1");
-	} else {
-		nvram_set("lfp_disable", "0");
 	}
 
-	if (nvram_get_int("lfp_disable") == 0) {
-		restart_lfp();
-	}
+	restart_lfp();
 #endif
 
 #if defined(RTCONFIG_BCMFA) && !defined(RTCONFIG_BCM_7114)
@@ -11270,6 +11267,8 @@ void set_acs_ifnames()
 #elif defined(XD4PRO)
         int acs_5g_unit = 1;
 #endif
+
+	acs_guard_migrate();	/* once: hand 5 GHz radios to acsd (rc/acs_guard_core.c) */
 
 	snprintf(prefix_2g, sizeof(prefix_5g), "wl%d_", WL_2G_BAND);
 	snprintf(prefix_5g, sizeof(prefix_5g), "wl%d_", WL_5G_BAND);

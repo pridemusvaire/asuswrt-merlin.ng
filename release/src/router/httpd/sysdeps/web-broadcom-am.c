@@ -512,10 +512,10 @@ sta_list:
 
 #ifdef RTCONFIG_IPV6
 	/* Obtain IPv6 info */
-	if (ipv6_enabled()) {
+	if (ipv6_enabled() && httpd_ensure_temp_dir() == 0) {
 		get_ipv6_client_info();
 		get_ipv6_client_list();
-		ipv6list = read_whole_file("/tmp/ipv6_client_list");
+		ipv6list = read_whole_file(IPV6_CLIENT_LIST);
 	}
 #endif
 
@@ -553,6 +553,7 @@ sta_list:
 			line = strtok(leaselistptr, "\n");
 			while (line) {
 				if ( (sscanf(line,"%*s %17s %15s %32s %*s", macentry, ipentry, tmp) == 3) &&
+				     valid_dhcp_lease_fields(macentry, tmp) &&
 				     (!strcasecmp(macentry, ether_etoa((void *)&auth->ea[i], ea))) ) {
 					found += 2;
 					break;
@@ -729,6 +730,7 @@ sta_list:
 					line = strtok(leaselistptr, "\n");
 					while (line) {
 						if ( (sscanf(line,"%*s %17s %15s %32s %*s", macentry, ipentry, tmp) == 3) &&
+						     valid_dhcp_lease_fields(macentry, tmp) &&
 						     (!strcasecmp(macentry, ether_etoa((void *)&auth->ea[ii], ea))) ) {
 							found += 2;
 							break;

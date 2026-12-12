@@ -1886,6 +1886,8 @@ init(int argc, char * * argv, struct runtime_vars * v)
 		}
 	}
 
+	umask(077);
+
 #ifndef NO_BACKGROUND_NO_PIDFILE
 	if(debug_flag)
 	{
@@ -2129,6 +2131,14 @@ print_usage:
 
 /* === main === */
 /* process HTTP or SSDP requests */
+static int gen_current_notify_interval(int notify_interval) {
+	/* if possible, remove a random number of seconds between 1 and 64 */
+	if (notify_interval > 65)
+		return notify_interval - 1 - (random() & 0x3f);
+	else
+		return notify_interval;
+}
+
 int
 main(int argc, char * * argv)
 {
@@ -2168,6 +2178,7 @@ main(int argc, char * * argv)
 	fd_set readset;	/* for select() */
 	fd_set writeset;
 	struct timeval timeout, timeofday, lasttimeofday = {0, 0};
+	int current_notify_interval;	/* with random variation */
 	int max_fd = -1;
 #ifdef USE_MINIUPNPDCTL
 	int sctl = -1;
@@ -2254,6 +2265,13 @@ main(int argc, char * * argv)
 	memset(&v, 0, sizeof(v));
 	if(init(argc, argv, &v) != 0)
 		return 1;
+#ifdef ENABLE_NATPMP
+	if(GETFLAG(SECUREMODEMASK) && GETFLAG(ENABLENATPMPMASK)) {
+		syslog(LOG_NOTICE, "NAT-PMP/PCP disabled in secure mode: UDP source ownership cannot be verified");
+		CLEARFLAG(ENABLENATPMPMASK);
+	}
+#endif
+	current_notify_interval = gen_current_notify_interval(v.notify_interval);
 #ifdef ENABLE_HTTPS
 	if(init_ssl() < 0)
 		return 1;
@@ -2482,7 +2500,7 @@ main(int argc, char * * argv)
 #endif
 
 #if defined(ENABLE_IPV6) && defined(ENABLE_PCP)
-	if(!GETFLAG(IPV6DISABLEDMASK)) {
+	if(GETFLAG(ENABLENATPMPMASK) && !GETFLAG(IPV6DISABLEDMASK)) {
 		spcp_v6 = OpenAndConfPCPv6Socket();
 	}
 #endif
@@ -2660,13 +2678,13 @@ main(int argc, char * * argv)
 		if(upnp_gettimeofday(&timeofday) < 0)
 		{
 			syslog(LOG_ERR, "gettimeofday(): %m");
-			timeout.tv_sec = v.notify_interval;
+			timeout.tv_sec = current_notify_interval;
 			timeout.tv_usec = 0;
 		}
 		else
 		{
 			/* the comparaison is not very precise but who cares ? */
-			if(timeofday.tv_sec >= (lasttimeofday.tv_sec + v.notify_interval))
+			if(timeofday.tv_sec >= (lasttimeofday.tv_sec + current_notify_interval))
 			{
 				if (GETFLAG(ENABLEUPNPMASK))
 					SendSSDPNotifies2(snotify,
@@ -2676,12 +2694,13 @@ main(int argc, char * * argv)
 #endif
 				                  v.notify_interval << 1);
 				memcpy(&lasttimeofday, &timeofday, sizeof(struct timeval));
-				timeout.tv_sec = v.notify_interval;
+				current_notify_interval = gen_current_notify_interval(v.notify_interval);
+				timeout.tv_sec = current_notify_interval;
 				timeout.tv_usec = 0;
 			}
 			else
 			{
-				timeout.tv_sec = lasttimeofday.tv_sec + v.notify_interval
+				timeout.tv_sec = lasttimeofday.tv_sec + current_notify_interval
 				                 - timeofday.tv_sec;
 				if(timeofday.tv_usec > lasttimeofday.tv_usec)
 				{

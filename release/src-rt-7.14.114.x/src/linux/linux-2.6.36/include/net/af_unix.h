@@ -8,6 +8,7 @@
 
 extern void unix_inflight(struct file *fp);
 extern void unix_notinflight(struct file *fp);
+extern void unix_gc_barrier(void);
 extern void unix_gc(void);
 extern void wait_for_unix_gc(void);
 extern struct sock *unix_get_socket(struct file *filp);
@@ -59,6 +60,9 @@ struct unix_sock {
 	unsigned int		gc_maybe_cycle : 1;
 	unsigned char		recursion_level;
 	struct socket_wq	peer_wq;
+#ifndef __GENKSYMS__ /* security backport: appended at the end and hidden from modversions, so binary-only modules see an unchanged layout */
+	wait_queue_t		peer_wake;
+#endif
 };
 #define unix_sk(__sk) ((struct unix_sock *)__sk)
 

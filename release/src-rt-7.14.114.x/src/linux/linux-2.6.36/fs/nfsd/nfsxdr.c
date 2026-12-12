@@ -289,6 +289,9 @@ nfssvc_decode_writeargs(struct svc_rqst *rqstp, __be32 *p,
 	 */
 	if (len > NFSSVC_MAXBLKSIZE_V2)
 		return 0;
+	if ((char *)p > (char *)rqstp->rq_arg.head[0].iov_base +
+	    rqstp->rq_arg.head[0].iov_len)
+		return 0;
 
 	/*
 	 * Check to make sure that we got the right number of
@@ -353,6 +356,8 @@ nfssvc_decode_readlinkargs(struct svc_rqst *rqstp, __be32 *p, struct nfsd_readli
 {
 	if (!(p = decode_fh(p, &args->fh)))
 		return 0;
+	if (!rqstp->rq_respages[rqstp->rq_resused])
+		return 0;
 	args->buffer = page_address(rqstp->rq_respages[rqstp->rq_resused++]);
 
 	return xdr_argsize_check(rqstp, p);
@@ -394,6 +399,8 @@ nfssvc_decode_readdirargs(struct svc_rqst *rqstp, __be32 *p,
 	if (args->count > PAGE_SIZE)
 		args->count = PAGE_SIZE;
 
+	if (!rqstp->rq_respages[rqstp->rq_resused])
+		return 0;
 	args->buffer = page_address(rqstp->rq_respages[rqstp->rq_resused++]);
 
 	return xdr_argsize_check(rqstp, p);

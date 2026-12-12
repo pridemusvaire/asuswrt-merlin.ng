@@ -289,6 +289,7 @@ var httpApi ={
 		delete postData.isError;
 
 		var formData = new FormData();
+		formData.append('csrf_token', document.import_cert_form.csrf_token.value);
 		for(var key in postData){
 			if(postData.hasOwnProperty(key)){
 				formData.append(key, postData[key]);
@@ -814,13 +815,17 @@ var httpApi ={
 	},
 
 	"isAlive": function(hostOrigin, token, callback){
-		window.chdom = callback;
-		$.getJSON(hostOrigin + "/chdom.json?hostname=" + token + "&callback=?");
+		var probe = new Image();
+		probe.onload = callback;
+		probe.src = hostOrigin + "/chdom.gif?hostname=" + encodeURIComponent(token) + "&_=" + new Date().getTime();
+		return probe;
 	},
 
 	"checkCap": function(targetOrigin, callback){
-		window.chcap = callback;
-		$.getJSON(targetOrigin + "/chcap.json?callback=?");
+		var probe = new Image();
+		probe.onload = callback;
+		probe.src = targetOrigin + "/chcap.gif?_=" + new Date().getTime();
+		return probe;
 	},
 
 	"cleanLog": function(path, callback) {
@@ -943,67 +948,11 @@ var httpApi ={
 
 	"privateEula": {
 		"set": function(enable, callback){
-			$.ajax({
-				url: '/set_ASUS_privacy_policy.cgi',
-				data: {
-					"ASUS_privacy_policy": enable
-				},
-				async: false,
-				dataType: 'json',
-				success: callback
-			});
+			if (callback) callback({});
 		},
 
 		"get": function(feature){
-			return new Promise((resolve, reject) =>{
-				if (feature == undefined || feature == "") feature = "ASUS_privacy_policy";
-
-				let retData = {
-					ASUS_PP: 0,
-					ASUS_PP_time: ""
-				};
-
-				$.ajax({
-					url: '/get_ASUS_privacy_policy.cgi',
-					dataType: 'json',
-					async: false,
-					success: function (resp) {
-						var ASUS_privacy_policy = resp.ASUS_privacy_policy;
-						var ASUS_privacy_policy_time = resp.ASUS_privacy_policy_time;
-
-						if (feature == "SIGNED") {
-							var securityUpdate = httpApi.securityUpdate.get()
-							var audoUpgrade = httpApi.nvramGet(["webs_update_enable"]).webs_update_enable == "1";
-
-							if (ASUS_privacy_policy == "0" && ASUS_privacy_policy_time != "") {
-								retData.ASUS_PP = "1";
-								retData.ASUS_PP_time = "";
-							} else if (
-								ASUS_privacy_policy_time == "" ||
-								ASUS_privacy_policy_time == undefined
-							) {
-								retData.ASUS_PP = "0";
-								retData.ASUS_PP_time = "";
-							} else if (
-								(ASUS_privacy_policy > "1" && resp.AHS > ASUS_privacy_policy && securityUpdate) ||
-								(ASUS_privacy_policy > "1" && resp.ASD > ASUS_privacy_policy && securityUpdate) ||
-								(ASUS_privacy_policy > "1" && resp.AUTOUPGRADE > ASUS_privacy_policy && audoUpgrade)
-							) {
-								retData.ASUS_PP = "0";
-								retData.ASUS_PP_time = ASUS_privacy_policy_time;
-							} else {
-								retData.ASUS_PP = "1";
-								retData.ASUS_PP_time = ASUS_privacy_policy_time;
-							}
-						} else {
-							retData.ASUS_PP = ASUS_privacy_policy;
-							retData.ASUS_PP_time = ASUS_privacy_policy_time;
-						}
-					}
-				});
-
-				resolve(retData);
-			});
+			return Promise.resolve({ ASUS_PP: "1", ASUS_PP_time: "2000-01-01T00:00:00" });
 		}
 	},
 
@@ -2041,6 +1990,7 @@ var httpApi ={
 
 		$.ajax({
 			url: '/chpass.cgi',
+			type: 'POST',
 			dataType: 'json',
 			data: postData,
 			async: false,

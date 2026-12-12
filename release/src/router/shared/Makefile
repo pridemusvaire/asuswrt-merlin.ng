@@ -2,7 +2,12 @@ include ../common.mak
 include $(SRCBASE)/.config
 include ../.config
 
-CFLAGS += $(if $(RTCONFIG_DEBUG),-g,-Os) -Wall $(EXTRACFLAGS) -fPIC
+CFLAGS += $(if $(RTCONFIG_DEBUG),-g,-Os) -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -fPIC
+ifeq ($(HND_ROUTER),y)
+LDFLAGS += $(NETWORK_DAEMON_HARDEN_LDFLAGS)
+else
+LDFLAGS += $(NETWORK_DAEMON_HARDEN_LD_FLAGS)
+endif
 #CFLAGS += $(PRIVATE_EXTRACFLAGS)
 CFLAGS += -I. -I$(TOP)/shared -I$(SRCBASE)/include
 
@@ -135,6 +140,7 @@ endif
 OBJS = shutils.o defaults.o model.o rtstate.o boardapi.o
 OBJS += network_utility.o
 OBJS += misc.o version.o files.o strings.o process.o
+OBJS += login_budget.o
 OBJS += bin_sem_asus.o semaphore.o pids.o $(if $(wildcard notify_rc.c),notify_rc.o,prebuild/notify_rc.o)
 OBJS += discover.o
 OBJS += base64.o

@@ -444,6 +444,11 @@ static int netlink_create(struct net *net, struct socket *sock, int protocol,
 	if (protocol < 0 || protocol >= MAX_LINKS)
 		return -EPROTONOSUPPORT;
 
+	if ((protocol == 17 || protocol == NETLINK_SCSITRANSPORT ||
+	     protocol == 20) &&
+	    !kern && !capable(CAP_NET_ADMIN))
+		return -EPERM;
+
 	netlink_lock_table();
 #ifdef CONFIG_MODULES
 	if (!nl_table[protocol].registered) {
@@ -638,6 +643,9 @@ static int netlink_bind(struct socket *sock, struct sockaddr *addr,
 	struct sockaddr_nl *nladdr = (struct sockaddr_nl *)addr;
 	int err;
 
+	if (addr_len < sizeof(struct sockaddr_nl))
+		return -EINVAL;
+
 	if (nladdr->nl_family != AF_NETLINK)
 		return -EINVAL;
 
@@ -692,11 +700,14 @@ static int netlink_connect(struct socket *sock, struct sockaddr *addr,
 		nlk->dst_group  = 0;
 		return 0;
 	}
+	if (alen < sizeof(struct sockaddr_nl))
+		return -EINVAL;
 	if (addr->sa_family != AF_NETLINK)
 		return -EINVAL;
 
-	/* Only superuser is allowed to send multicasts */
-	if (nladdr->nl_groups && !netlink_capable(sock, NL_NONROOT_SEND))
+	/* Only superuser may send to user sockets or multicast groups */
+	if ((nladdr->nl_pid || nladdr->nl_groups) &&
+	    !netlink_capable(sock, NL_NONROOT_SEND))
 		return -EPERM;
 
 	if (!nlk->pid)
@@ -903,6 +914,11 @@ int netlink_unicast(struct sock *ssk, struct sk_buff *skb,
 	struct sock *sk;
 	int err;
 	long timeo;
+
+	if (pid == 0 && netlink_is_kernel(ssk)) {
+		kfree_skb(skb);
+		return -ELOOP;
+	}
 
 	skb = netlink_trim(skb, gfp_any());
 
@@ -1320,6 +1336,13 @@ static int netlink_sendmsg(struct kiocb *kiocb, struct socket *sock,
 	struct sk_buff *skb;
 	int err;
 	struct scm_cookie scm;
+	unsigned int netlink_skb_flags = 0;
+
+	if ((sk->sk_protocol == 17 ||
+	     sk->sk_protocol == NETLINK_SCSITRANSPORT ||
+	     sk->sk_protocol == 20) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 
 	if (msg->msg_flags&MSG_OOB)
 		return -EOPNOTSUPP;
@@ -1334,12 +1357,16 @@ static int netlink_sendmsg(struct kiocb *kiocb, struct socket *sock,
 
 	if (msg->msg_namelen) {
 		err = -EINVAL;
+		if (msg->msg_namelen < sizeof(struct sockaddr_nl))
+			goto out;
 		if (addr->nl_family != AF_NETLINK)
 			goto out;
+		netlink_skb_flags |= NETLINK_SKB_DST;
 		dst_pid = addr->nl_pid;
 		dst_group = ffs(addr->nl_groups);
 		err =  -EPERM;
-		if (dst_group && !netlink_capable(sock, NL_NONROOT_SEND))
+		if ((dst_pid || dst_group) &&
+		    !netlink_capable(sock, NL_NONROOT_SEND))
 			goto out;
 	} else {
 		dst_pid = nlk->dst_pid;
@@ -1362,6 +1389,7 @@ static int netlink_sendmsg(struct kiocb *kiocb, struct socket *sock,
 
 	NETLINK_CB(skb).pid	= nlk->pid;
 	NETLINK_CB(skb).dst_group = dst_group;
+	NETLINK_CB(skb).flags	= netlink_skb_flags;
 	NETLINK_CB(skb).loginuid = audit_get_loginuid(current);
 	NETLINK_CB(skb).sessionid = audit_get_sessionid(current);
 	security_task_getsecid(current, &(NETLINK_CB(skb).sid));

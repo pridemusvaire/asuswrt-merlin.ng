@@ -153,6 +153,12 @@ void unix_notinflight(struct file *fp)
 	}
 }
 
+void unix_gc_barrier(void)
+{
+	spin_lock(&unix_gc_lock);
+	spin_unlock(&unix_gc_lock);
+}
+
 static void scan_inflight(struct sock *x, void (*func)(struct unix_sock *),
 			  struct sk_buff_head *hitlist)
 {
@@ -317,6 +323,10 @@ void unix_gc(void)
 			list_move_tail(&u->link, &gc_candidates);
 			u->gc_candidate = 1;
 			u->gc_maybe_cycle = 1;
+			if (u->sk.sk_state == TCP_LISTEN) {
+				unix_state_lock(&u->sk);
+				unix_state_unlock(&u->sk);
+			}
 		}
 	}
 

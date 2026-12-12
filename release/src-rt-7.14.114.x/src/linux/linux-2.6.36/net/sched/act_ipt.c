@@ -19,6 +19,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <net/netlink.h>
 #include <net/pkt_sched.h>
@@ -44,6 +45,12 @@ static int ipt_init_target(struct ipt_entry_target *t, char *table, unsigned int
 	struct xt_tgchk_param par;
 	struct xt_target *target;
 	int ret = 0;
+
+	if (!strncmp(t->u.user.name, "TRIGGER", sizeof(t->u.user.name)))
+		return -EINVAL;
+
+	if (!strncmp(t->u.user.name, "ROUTE", sizeof(t->u.user.name)))
+		return -EOPNOTSUPP;
 
 	target = xt_request_find_target(AF_INET, t->u.user.name,
 					t->u.user.revision);
@@ -95,6 +102,11 @@ static int tcf_ipt_release(struct tcf_ipt *ipt, int bind)
 	return ret;
 }
 
+static void tcf_ipt_free_rcu(struct rcu_head *head)
+{
+	kfree(container_of(head, struct tcf_common, tcfc_rcu));
+}
+
 static const struct nla_policy ipt_policy[TCA_IPT_MAX + 1] = {
 	[TCA_IPT_TABLE]	= { .type = NLA_STRING, .len = IFNAMSIZ },
 	[TCA_IPT_HOOK]	= { .type = NLA_U32 },
@@ -127,7 +139,8 @@ static int tcf_ipt_init(struct nlattr *nla, struct nlattr *est,
 		return -EINVAL;
 
 	td = (struct ipt_entry_target *)nla_data(tb[TCA_IPT_TARG]);
-	if (nla_len(tb[TCA_IPT_TARG]) < td->u.target_size)
+	if (td->u.target_size < sizeof(*td) ||
+	    nla_len(tb[TCA_IPT_TARG]) < td->u.target_size)
 		return -EINVAL;
 
 	if (tb[TCA_IPT_INDEX] != NULL)
@@ -184,7 +197,12 @@ err3:
 err2:
 	kfree(tname);
 err1:
-	kfree(pc);
+	if (ret == ACT_P_CREATED) {
+		gen_kill_estimator(&pc->tcfc_bstats, &pc->tcfc_rate_est);
+		call_rcu(&pc->tcfc_rcu, tcf_ipt_free_rcu);
+	} else {
+		tcf_ipt_release(ipt, bind);
+	}
 	return err;
 }
 

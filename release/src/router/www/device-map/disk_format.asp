@@ -290,13 +290,13 @@ function showLoadingUpdate(){
 					parent.document.getElementById('iconUSBdisk_'+diskOrder).style.backgroundPosition = '1px -206px';
 				}
 				document.getElementById('btn_format').disabled = false;
-				$('#textarea_disk0').html($(xml).find('disk_log').text());
+				$('#textarea_disk0').text($(xml).find('disk_log').text());
 				return false;
 			}
 			progressBar++;
 			document.getElementById("updateProgress").style.width = progressBar + "%";
 			document.getElementById('progress_bar_no').innerHTML = progressBar + "%";
-			$('#textarea_disk0').html($(xml).find('disk_log').text());
+			$('#textarea_disk0').text($(xml).find('disk_log').text());
 			if(progressBar > 100) {
 				document.getElementById('progressBar').style.display = "none";
 				document.getElementById('scan_status_field').style.display = "";

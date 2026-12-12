@@ -30,6 +30,9 @@
 #include <bcmnvram.h>
 #include <shutils.h>
 #include <sys/types.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/wait.h>
 #include <dirent.h>
 #include <sys/mount.h>
 #include <sys/vfs.h>
@@ -39,6 +42,7 @@
 #include <sys/reboot.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <sys/utsname.h>
 #include <sys/param.h>
 #include <net/ethernet.h>
@@ -46,7 +50,610 @@
 #include <pwd.h>
 #endif
 #include <shared.h>
+#include <networkmap.h>
 #include "flash_mtd.h"
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+#define HTTPD_UPGRADE_DIRECTORY "/tmp/httpd-upgrade"
+#define HTTPD_UPGRADE_IMAGE HTTPD_UPGRADE_DIRECTORY "/linux.trx"
+#define HTTPD_UPGRADE_IDENTITY HTTPD_UPGRADE_DIRECTORY "/identity"
+
+static int
+httpd_upgrade_spool_present(void)
+{
+	struct stat st;
+
+	if (lstat(HTTPD_UPGRADE_DIRECTORY, &st) != 0)
+		return errno != ENOENT;
+	if (!S_ISDIR(st.st_mode))
+		return 1;
+	if (lstat(HTTPD_UPGRADE_IMAGE, &st) == 0 || errno != ENOENT)
+		return 1;
+	if (lstat(HTTPD_UPGRADE_IDENTITY, &st) == 0 || errno != ENOENT)
+		return 1;
+	return 0;
+}
+
+static int
+httpd_upgrade_spool_valid(void)
+{
+	int directory_fd = -1, image_fd = -1, identity_fd = -1;
+	int valid = 0;
+	ssize_t count;
+	size_t identity_len = 0;
+	struct stat directory, image, opened, identity_file;
+	unsigned long long expected_device, expected_inode, expected_size;
+	char identity[96];
+	char trailing;
+
+	directory_fd = open(HTTPD_UPGRADE_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (directory_fd < 0 || fstat(directory_fd, &directory) != 0 ||
+	    !S_ISDIR(directory.st_mode) || directory.st_uid != 0 ||
+	    (directory.st_mode & 07777) != 0700)
+		goto done;
+	identity_fd = openat(directory_fd, "identity", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (identity_fd < 0 || fstat(identity_fd, &identity_file) != 0 ||
+	    !S_ISREG(identity_file.st_mode) || identity_file.st_uid != 0 ||
+	    identity_file.st_nlink != 1 || (identity_file.st_mode & 0777) != 0600 ||
+	    identity_file.st_size <= 0 || identity_file.st_size >= sizeof(identity))
+		goto done;
+	while (identity_len < (size_t)identity_file.st_size) {
+		count = read(identity_fd, identity + identity_len,
+			identity_file.st_size - identity_len);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			goto done;
+		identity_len += count;
+	}
+	do {
+		count = read(identity_fd, identity + identity_len, 1);
+	} while (count < 0 && errno == EINTR);
+	if (count != 0)
+		goto done;
+	identity[identity_len] = '\0';
+	if (sscanf(identity, "%llu %llu %llu%c", &expected_device,
+		&expected_inode, &expected_size, &trailing) != 3)
+		goto done;
+	image_fd = openat(directory_fd, "linux.trx", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (image_fd < 0 || fstat(image_fd, &opened) != 0 || lstat(HTTPD_UPGRADE_IMAGE, &image) != 0 ||
+	    !S_ISREG(opened.st_mode) || opened.st_uid != 0 || opened.st_nlink != 1 ||
+	    (opened.st_mode & 0777) != 0600 || opened.st_dev != image.st_dev ||
+	    opened.st_ino != image.st_ino || !S_ISREG(image.st_mode) ||
+	    image.st_uid != 0 || image.st_nlink != 1 || (image.st_mode & 0777) != 0600 ||
+	    (unsigned long long)opened.st_dev != expected_device ||
+	    (unsigned long long)opened.st_ino != expected_inode ||
+	    (unsigned long long)opened.st_size != expected_size)
+		goto done;
+	valid = 1;
+done:
+	if (identity_fd >= 0)
+		close(identity_fd);
+	if (image_fd >= 0)
+		close(image_fd);
+	if (directory_fd >= 0)
+		close(directory_fd);
+	return valid;
+}
+
+static void
+upgrade_abort_invalid_spool(int stop_commit)
+{
+	if (stop_commit == 0)
+		nvram_unset(ASUS_STOP_COMMIT);
+	nvram_set("sys_reboot_reason", "rc_upg_spool");
+	kill(1, SIGTERM);
+}
+#endif
+
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+#define DNSMASQ_BLOCKLIST_LOG	"/var/log/dnsmasq_blocklist.log"
+#define DNSMASQ_BLOCKLIST_EXTERNAL_BYTES	(10 * 1024 * 1024)
+#define DNSMASQ_BLOCKLIST_RUNTIME_NAME	"runtime.conf"
+#define DNSMASQ_BLOCKLIST_STAMP	"/tmp/.dnsmasq-blocklist.stamp"
+#define DNSMASQ_BLOCKLIST_IO_BUF	(64 * 1024)
+#endif
+
+#if defined(RTCONFIG_DNSMASQ_BLOCKLIST) || defined(RTCONFIG_DNSCRYPT)
+/* Parse MemAvailable (or MemFree as fallback) from /proc/meminfo, in kB */
+static long blocklist_free_kb(void)
+{
+	FILE *fp;
+	char line[128];
+	long free_kb = -1, avail_kb = -1;
+
+	if (!(fp = fopen("/proc/meminfo", "r")))
+		return -1;
+	while (fgets(line, sizeof(line), fp)) {
+		if (!strncmp(line, "MemAvailable:", 13))
+			sscanf(line + 13, "%ld", &avail_kb);
+		else if (!strncmp(line, "MemFree:", 8))
+			sscanf(line + 8, "%ld", &free_kb);
+	}
+	fclose(fp);
+	return (avail_kb >= 0) ? avail_kb : free_kb;
+}
+
+/* True if a swap device/file is currently active (more than just the /proc/swaps header line) */
+static int blocklist_swap_active(void)
+{
+	FILE *fp;
+	int lines = 0;
+	char line[256];
+
+	if (!(fp = fopen("/proc/swaps", "r")))
+		return 0;
+	while (fgets(line, sizeof(line), fp))
+		lines++;
+	fclose(fp);
+	return lines > 1;
+}
+
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+/* Keep large lists on writable USB storage; JFFS is too small for them. */
+static int blocklist_get_paths(char *dir, size_t dir_len, char *file, size_t file_len)
+{
+	DIR *mounts;
+	struct dirent *entry;
+	struct statfs fs;
+	char mountpoint[PATH_MAX];
+
+	if ((mounts = opendir("/tmp/mnt")) != NULL) {
+		while ((entry = readdir(mounts)) != NULL) {
+			if (entry->d_name[0] == '.')
+				continue;
+			snprintf(mountpoint, sizeof(mountpoint), "/tmp/mnt/%s", entry->d_name);
+			if (access(mountpoint, W_OK) || statfs(mountpoint, &fs))
+				continue;
+			if (fs.f_bavail * fs.f_bsize < (unsigned long long)220 * 1024 * 1024)
+				continue;
+			snprintf(dir, dir_len, "%s/.asuswrt-dnsmasq-blocklist", mountpoint);
+			closedir(mounts);
+			snprintf(file, file_len, "%s/blockinglist.conf", dir);
+			return 1;
+		}
+		closedir(mounts);
+	}
+
+	return 0;
+}
+
+static int blocklist_open_directory(const char *dir)
+{
+	struct stat st;
+	char parent[PATH_MAX];
+	char *slash;
+	int fd;
+
+	if (snprintf(parent, sizeof(parent), "%s", dir) >= sizeof(parent) ||
+	    !(slash = strrchr(parent, '/')) || slash == parent)
+		return -1;
+	*slash = '\0';
+	if (lstat(parent, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0)
+		return -1;
+	if (mkdir(dir, 0700) < 0 && errno != EEXIST)
+		return -1;
+	fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 &&
+	    (st.st_mode & 07777) == 0700)
+		return fd;
+	close(fd);
+	return -1;
+}
+
+static int blocklist_prepare_file_at(int dirfd, const char *path, int create)
+{
+	struct stat st;
+	int fd;
+
+	fd = openat(dirfd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0 && create && errno == ENOENT)
+		fd = openat(dirfd, path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd < 0)
+		return 0;
+	/* Skip a no-op fchmod: it would bump ctime and invalidate the runtime stamp. */
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 ||
+	    ((st.st_mode & 07777) != 0600 && (fchmod(fd, 0600) < 0 || fstat(fd, &st) < 0)) ||
+	    (st.st_mode & 0077)) {
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	return 1;
+}
+
+static int blocklist_external_path(const char *path)
+{
+	return !strncmp(path, "/tmp/mnt/", strlen("/tmp/mnt/"));
+}
+
+static int blocklist_valid_domain(const char *domain)
+{
+	const unsigned char *p = (const unsigned char *)domain;
+	size_t label_len = 0, total_len = strlen(domain);
+
+	if (!total_len || total_len > 253)
+		return 0;
+	for (; *p; p++) {
+		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		    (*p >= '0' && *p <= '9')) {
+			label_len++;
+		} else if (*p == '-') {
+			if (!label_len)
+				return 0;
+			label_len++;
+		} else if (*p == '.') {
+			if (!label_len || label_len > 63 || p[-1] == '-')
+				return 0;
+			label_len = 0;
+		} else {
+			return 0;
+		}
+	}
+	return label_len && label_len <= 63 && p[-1] != '-';
+}
+
+static int blocklist_safe_config_path(const char *path)
+{
+	const unsigned char *p = (const unsigned char *)path;
+
+	if (!*p)
+		return 0;
+	for (; *p; p++) {
+		if (*p < 0x20 || *p == 0x7f || *p == '#' || *p == '\\')
+			return 0;
+	}
+	return 1;
+}
+
+static int blocklist_parse_data_line(char *line, char **domain, char **address,
+				     const char *block_ip)
+{
+	static char valid_address[INET6_ADDRSTRLEN];
+	char *p, *separator;
+	size_t len;
+	struct in_addr addr4;
+	struct in6_addr addr6;
+
+	len = strlen(line);
+	while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+		line[--len] = '\0';
+	while (len && isspace((unsigned char)line[len - 1]))
+		line[--len] = '\0';
+	while (*line && isspace((unsigned char)*line))
+		line++;
+
+	*address = NULL;
+	if (!strncmp(line, "server=/", 8)) {
+		p = line + 8;
+		separator = strchr(p, '/');
+		if (!separator || strcmp(separator, "/#"))
+			return 0;
+		*separator = '\0';
+		*domain = p;
+		return blocklist_valid_domain(*domain) ? 3 : 0;
+	}
+	if (!strncmp(line, "local=/", 7)) {
+		p = line + 7;
+		separator = strchr(p, '/');
+		if (!separator || separator[1] != '\0')
+			return 0;
+		*separator = '\0';
+		*domain = p;
+		return blocklist_valid_domain(*domain) ? 1 : 0;
+	}
+	if (strncmp(line, "address=/", 9))
+		return 0;
+	p = line + 9;
+	separator = strchr(p, '/');
+	if (!separator)
+		return 0;
+	*separator = '\0';
+	*domain = p;
+	*address = separator + 1;
+	if (strchr(*address, '/') || strcmp(*address, block_ip) || !blocklist_valid_domain(*domain))
+		return 0;
+	/* Lists repeat one sink address; skip re-parsing an already accepted string. */
+	if (strcmp(*address, valid_address)) {
+		if (inet_pton(AF_INET, *address, &addr4) != 1 &&
+		    inet_pton(AF_INET6, *address, &addr6) != 1)
+			return 0;
+		if (strlen(*address) < sizeof(valid_address))
+			strcpy(valid_address, *address);
+	}
+	return 2;
+}
+
+static FILE *blocklist_open_data_file_at(int dirfd, const char *path)
+{
+	struct stat st;
+	FILE *fp;
+	int fd = openat(dirfd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+	if (fd < 0)
+		return NULL;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (st.st_mode & 0077)) {
+		close(fd);
+		return NULL;
+	}
+	fp = fdopen(fd, "r");
+	if (!fp)
+		close(fd);
+	else
+		setvbuf(fp, NULL, _IOFBF, DNSMASQ_BLOCKLIST_IO_BUF);
+	return fp;
+}
+
+static int blocklist_create_temp_file(int dirfd, const char *prefix, char *name, size_t name_len)
+{
+	struct stat st;
+	struct timeval now;
+	static unsigned long serial;
+	int fd, attempt;
+
+	gettimeofday(&now, NULL);
+	for (attempt = 0; attempt < 32; attempt++) {
+		if (snprintf(name, name_len, "%s.%ld.%lu.%lu", prefix, (long)getpid(),
+			     (unsigned long)now.tv_usec, serial++) >= name_len)
+			return -1;
+		fd = openat(dirfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+		if (fd < 0) {
+			if (errno == EEXIST)
+				continue;
+			return -1;
+		}
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+		    st.st_nlink == 1 && fchmod(fd, 0600) == 0 && fstat(fd, &st) == 0 &&
+		    S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_nlink == 1 && !(st.st_mode & 0077))
+			return fd;
+		close(fd);
+		unlinkat(dirfd, name, 0);
+		return -1;
+	}
+	return -1;
+}
+
+static int blocklist_download(char *const argv[], int output_fd)
+{
+	pid_t pid, result;
+	int status;
+
+	pid = fork();
+	if (pid < 0)
+		return 0;
+	if (pid == 0) {
+		int fd;
+
+		if (dup2(output_fd, STDOUT_FILENO) < 0)
+			_exit(126);
+		fd = open("/dev/null", O_WRONLY);
+		if (fd >= 0) {
+			dup2(fd, STDERR_FILENO);
+			if (fd != STDERR_FILENO)
+				close(fd);
+		}
+		if (output_fd != STDOUT_FILENO)
+			close(output_fd);
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	do {
+		result = waitpid(pid, &status, 0);
+	} while (result < 0 && errno == EINTR);
+	return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int blocklist_write_data(FILE *input, FILE *config, const char *block_ip)
+{
+	char line[512], *domain, *address;
+	int type;
+
+	while (fgets(line, sizeof(line), input)) {
+		if (!strchr(line, '\n') && !feof(input)) {
+			while (fgets(line, sizeof(line), input) && !strchr(line, '\n'))
+				;
+			continue;
+		}
+		type = blocklist_parse_data_line(line, &domain, &address, block_ip);
+		if (!type)
+			continue;
+		fputs(type == 1 ? "local=/" : type == 2 ? "address=/" : "server=/", config);
+		fputs(domain, config);
+		if (type == 2) {
+			putc('/', config);
+			fputs(address, config);
+			putc('\n', config);
+		} else {
+			fputs(type == 1 ? "/\n" : "/#\n", config);
+		}
+		if (ferror(config))
+			return 0;
+	}
+	return !ferror(input);
+}
+
+static const char *const blocklist_stamp_names[] = {
+	"allowlist.conf", "blockinglist.conf", "denylist.conf", DNSMASQ_BLOCKLIST_RUNTIME_NAME
+};
+
+struct blocklist_stamp {
+	dev_t dev;
+	ino_t ino;
+	off_t size;
+	time_t mtime, ctime;
+};
+
+#define BLOCKLIST_STAMP_COUNT	(sizeof(blocklist_stamp_names) / sizeof(blocklist_stamp_names[0]))
+
+static int blocklist_stamp_get(int dirfd, struct blocklist_stamp *stamp, size_t count)
+{
+	struct stat st;
+	size_t i;
+
+	memset(stamp, 0, sizeof(*stamp) * count);
+	for (i = 0; i < count; i++) {
+		if (fstatat(dirfd, blocklist_stamp_names[i], &st, AT_SYMLINK_NOFOLLOW) < 0 ||
+		    !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1 || (st.st_mode & 0077))
+			return 0;
+		stamp[i].dev = st.st_dev;
+		stamp[i].ino = st.st_ino;
+		stamp[i].size = st.st_size;
+		stamp[i].mtime = st.st_mtime;
+		stamp[i].ctime = st.st_ctime;
+	}
+	return 1;
+}
+
+/* RAM-only, so every boot (and any input change this boot) revalidates the USB data. */
+static int blocklist_runtime_current(int dirfd)
+{
+	struct blocklist_stamp now[BLOCKLIST_STAMP_COUNT], saved[BLOCKLIST_STAMP_COUNT];
+	struct stat st;
+	int fd, ok = 0;
+
+	if (!blocklist_stamp_get(dirfd, now, BLOCKLIST_STAMP_COUNT))
+		return 0;
+	if ((fd = open(DNSMASQ_BLOCKLIST_STAMP, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return 0;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_nlink == 1 &&
+	    !(st.st_mode & 0077) && read(fd, saved, sizeof(saved)) == sizeof(saved))
+		ok = !memcmp(now, saved, sizeof(now));
+	close(fd);
+	return ok;
+}
+
+/* inputs: identities of the three source files captured before they were read. */
+static void blocklist_runtime_record(int dirfd, const struct blocklist_stamp *inputs)
+{
+	struct blocklist_stamp now[BLOCKLIST_STAMP_COUNT];
+	int fd;
+
+	unlink(DNSMASQ_BLOCKLIST_STAMP);
+	if (!blocklist_stamp_get(dirfd, now, BLOCKLIST_STAMP_COUNT) ||
+	    memcmp(now, inputs, sizeof(*inputs) * (BLOCKLIST_STAMP_COUNT - 1)))
+		return;
+	fd = open(DNSMASQ_BLOCKLIST_STAMP, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd < 0)
+		return;
+	if (write(fd, now, sizeof(now)) != sizeof(now)) {
+		close(fd);
+		unlink(DNSMASQ_BLOCKLIST_STAMP);
+		return;
+	}
+	close(fd);
+}
+
+/* Generated next to the list on USB: dnsmasq parses conf-file as root before
+ * dropping to nobody, whereas addn-hosts would be read as nobody and fail. */
+static int blocklist_build_runtime_config(int dirfd)
+{
+	FILE *allow = NULL, *block = NULL, *deny = NULL, *config = NULL;
+	struct blocklist_stamp inputs[BLOCKLIST_STAMP_COUNT - 1];
+	const char *block_ip = nvram_safe_get("dnsmasq_blocklist_ip");
+	char new_name[96] = "";
+	int fd, ok = 0, have_inputs;
+
+	if (!*block_ip)
+		block_ip = "0.0.0.0";
+	unlink(DNSMASQ_BLOCKLIST_STAMP);
+	have_inputs = blocklist_stamp_get(dirfd, inputs, BLOCKLIST_STAMP_COUNT - 1);
+	/* Drop the unreadable hosts output of earlier firmware. */
+	unlinkat(dirfd, "blockinglist.hosts", 0);
+	unlinkat(dirfd, "blockinglist.hosts.new", 0);
+	unlinkat(dirfd, DNSMASQ_BLOCKLIST_RUNTIME_NAME ".new", 0);
+	allow = blocklist_open_data_file_at(dirfd, "allowlist.conf");
+	block = blocklist_open_data_file_at(dirfd, "blockinglist.conf");
+	deny = blocklist_open_data_file_at(dirfd, "denylist.conf");
+	if (!allow || !block || !deny)
+		goto done;
+	/* Unique name: rc and the update worker may regenerate concurrently. */
+	fd = blocklist_create_temp_file(dirfd, DNSMASQ_BLOCKLIST_RUNTIME_NAME ".new",
+					new_name, sizeof(new_name));
+	if (fd < 0)
+		goto done;
+	if (!(config = fdopen(fd, "w"))) {
+		close(fd);
+		goto done;
+	}
+	setvbuf(config, NULL, _IOFBF, DNSMASQ_BLOCKLIST_IO_BUF);
+	if (!blocklist_write_data(allow, config, block_ip) ||
+	    !blocklist_write_data(block, config, block_ip) ||
+	    !blocklist_write_data(deny, config, block_ip) ||
+	    ferror(config))
+		goto done;
+	if (fclose(config) != 0) {
+		config = NULL;
+		goto done;
+	}
+	config = NULL;
+	if (renameat(dirfd, new_name, dirfd, DNSMASQ_BLOCKLIST_RUNTIME_NAME) != 0)
+		goto done;
+	*new_name = '\0';
+	ok = 1;
+	if (have_inputs)
+		blocklist_runtime_record(dirfd, inputs);
+
+done:
+	if (allow)
+		fclose(allow);
+	if (block)
+		fclose(block);
+	if (deny)
+		fclose(deny);
+	if (config)
+		fclose(config);
+	if (*new_name)
+		unlinkat(dirfd, new_name, 0);
+	return ok;
+}
+
+/* Returns 1 when private USB storage is usable; config is nonempty only for a validated list. */
+static int prepare_dnsmasq_blocklist(char *config, size_t config_len, int *update)
+{
+	char dir[PATH_MAX], file[PATH_MAX];
+	struct stat st;
+	int dirfd, missing;
+
+	*config = '\0';
+	if (!nvram_get_int("dnsmasq_blocklist_enable"))
+		return 0;
+	if (!blocklist_get_paths(dir, sizeof(dir), file, sizeof(file))) {
+		logmessage("dnsmasq_blocklist", "no writable USB storage with 220 MB free; blocklist disabled");
+		return 0;
+	}
+	if ((dirfd = blocklist_open_directory(dir)) < 0) {
+		logmessage("dnsmasq_blocklist", "USB blocklist storage is not private; blocklist disabled");
+		return 0;
+	}
+	missing = fstatat(dirfd, "blockinglist.conf", &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+	if (blocklist_prepare_file_at(dirfd, "blockinglist.conf", 1) &&
+	    blocklist_prepare_file_at(dirfd, "allowlist.conf", 1) &&
+	    blocklist_prepare_file_at(dirfd, "denylist.conf", 1) &&
+	    snprintf(config, config_len, "%s/" DNSMASQ_BLOCKLIST_RUNTIME_NAME, dir) < config_len &&
+	    blocklist_safe_config_path(config) &&
+	    (blocklist_runtime_current(dirfd) || blocklist_build_runtime_config(dirfd))) {
+		*update = missing;
+	} else {
+		*config = '\0';
+		logmessage("dnsmasq_blocklist", "blocklist data could not be safely prepared; skipping blocklist");
+	}
+	close(dirfd);
+	return 1;
+}
+#endif
+
+/* USB storage provides space, not memory; only active swap permits the configured large cap. */
+static int blocklist_effective_max_domains(int configured_max, int noswap_max)
+{
+	if (blocklist_swap_active())
+		return configured_max;
+	return (noswap_max > 0 && noswap_max < configured_max) ? noswap_max : configured_max;
+}
+#endif
 
 #if defined(RTCONFIG_CAPTIVE_PORTAL)
 #include "sqlite3.h"
@@ -74,14 +681,14 @@
 #include "libsmspdu.h"
 #endif
 #else
-int mkdir_if_none(const char *path)
+int mkdir_if_none_mode(const char *path, unsigned int mode)
 {
 	DIR *dp;
 	char cmd[PATH_MAX];
 
 	if (!(dp = opendir(path))) {
 		memset(cmd, 0, PATH_MAX);
-		sprintf(cmd, "mkdir -m 0777 -p '%s'", (char *)path);
+		snprintf(cmd, sizeof(cmd), "mkdir -m %04o -p '%s'", mode & 0777, (char *)path);
 		system(cmd);
 		return 1;
 	}
@@ -89,7 +696,102 @@ int mkdir_if_none(const char *path)
 
 	return 0;
 }
+
+int mkdir_if_none(const char *path)
+{
+	return mkdir_if_none_mode(path, 0755);
+}
+
 #endif	/* RTCONFIG_USB */
+
+int secure_root_config_dir(const char *path)
+{
+	struct stat st;
+	int fd, ret = -1;
+
+	if (geteuid() != 0) {
+		errno = EPERM;
+		return -1;
+	}
+	if (mkdir(path, 0755) != 0 && errno != EEXIST)
+		return -1;
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && fchown(fd, 0, 0) == 0 &&
+	    fchmod(fd, 0755) == 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    st.st_uid == 0 && !(st.st_mode & 0022))
+		ret = 0;
+	else
+		errno = EPERM;
+	close(fd);
+	return ret;
+}
+
+FILE *open_root_config_file(const char *directory, const char *name, mode_t mode)
+{
+	struct stat st;
+	int dirfd = -1, fd = -1;
+	FILE *fp = NULL;
+
+	if (!name || !*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
+		errno = EINVAL;
+		return NULL;
+	}
+	if (secure_root_config_dir(directory) != 0)
+		return NULL;
+	dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0022))
+		goto done;
+	if (unlinkat(dirfd, name, 0) != 0 && errno != ENOENT)
+		goto done;
+	fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode);
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || fchown(fd, 0, 0) != 0 ||
+	    fchmod(fd, mode) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1)
+		goto done;
+	fp = fdopen(fd, "w");
+	if (fp)
+		fd = -1;
+
+done:
+	if (fd >= 0) {
+		close(fd);
+		unlinkat(dirfd, name, 0);
+	}
+	if (dirfd >= 0)
+		close(dirfd);
+	return fp;
+}
+
+static int set_root_config_file_mode(const char *directory, const char *name, mode_t mode)
+{
+	struct stat st;
+	int dirfd = -1, fd = -1, ret = -1;
+
+	if (secure_root_config_dir(directory) != 0)
+		return -1;
+	dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0 || fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 0022))
+		goto done;
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || fchmod(fd, mode) != 0 ||
+	    fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (st.st_mode & 0022))
+		goto done;
+	ret = 0;
+
+done:
+	if (fd >= 0)
+		close(fd);
+	if (dirfd >= 0)
+		close(dirfd);
+	return ret;
+}
 
 #ifdef RTCONFIG_QTN
 #include "web-qtn.h"
@@ -840,20 +1542,28 @@ void setup_passwd(void)
 	create_passwd();
 }
 
-static char *make_salt(char *buf, size_t size)
+static char *make_salt(char *scheme_id, char *buf, size_t size)
 {
-	unsigned char tmp[6];
-	char *p;
-	int n;
+	unsigned char tmp[12];
+	char *p = NULL;
+	int n = 0, tmp_len = 0;
 
 	if (buf == NULL)
 		return NULL;
 
-	n = strlcpy(buf, "$1$", size);
+	if (!strcmp(scheme_id, "1")) {
+		n = strlcpy(buf, "$1$", size);
+		tmp_len = 6;
+	} else if (!strcmp(scheme_id, "5")) {
+		n = strlcpy(buf, "$5$", size);
+		tmp_len = 12;
+	} else
+		return buf;
+
 	n = (size - n - 1) / 4 * 3;
 	if (n > 0) {
-		if (n > sizeof(tmp))
-			n = sizeof(tmp);
+		if (n > tmp_len)
+			n = tmp_len;
 		f_read("/dev/urandom", tmp, n);
 		n = base64_encode(tmp, buf + 3, n);
 		buf[3 + n] = '\0';
@@ -882,6 +1592,54 @@ nvram_fsafe_get(const char *nvram, char *nvram_buf, size_t len)
 	} while(strlen(nvram_buf) == 0 && try > 0);
 }
 
+static char *make_md5_salt(char *buf, size_t size)
+{
+	char scheme_id[] = "1";
+
+	return make_salt(scheme_id, buf, size);
+}
+
+static void append_jffs_config_checked(FILE *out, const char *name)
+{
+	char path[128];
+	char buffer[1024];
+	struct stat st;
+	FILE *in;
+	int fd, path_len;
+	size_t count;
+
+	path_len = snprintf(path, sizeof(path), "/jffs/configs/%s.add", name);
+	if (path_len < 0 || (size_t)path_len >= sizeof(path))
+		return;
+	if (nvram_match("jffs2_scripts", "0")) {
+		logmessage("custom config", "Found %s, but custom configs are disabled!", path);
+		return;
+	}
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (st.st_mode & 0022)) {
+		logmessage("custom config", "Refusing unsafe custom config %s", path);
+		close(fd);
+		return;
+	}
+	if ((in = fdopen(fd, "r")) == NULL) {
+		close(fd);
+		return;
+	}
+	while ((count = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+		if (fwrite(buffer, 1, count, out) != count) {
+			logmessage("custom config", "Unable to append custom config %s", path);
+			break;
+		}
+	}
+	if (ferror(in))
+		logmessage("custom config", "Unable to read custom config %s", path);
+	fclose(in);
+}
+
 void create_passwd(void)
 {
 	FILE *fp;
@@ -904,8 +1662,14 @@ void create_passwd(void)
 #endif
 
 #if defined(RTCONFIG_OPENVPN)
-	mkdir_if_none("/etc/pam.d");
-	f_write_string("/etc/pam.d/openvpn", "auth required pam_unix.so\n", 0, 0644);
+	if (secure_root_config_dir("/etc/pam.d") == 0 &&
+	    (unlink("/etc/pam.d/openvpn") == 0 || errno == ENOENT)) {
+		if (f_write_excl("/etc/pam.d/openvpn", "auth required pam_unix.so\n",
+				sizeof("auth required pam_unix.so\n") - 1, 0, 0644) !=
+		    sizeof("auth required pam_unix.so\n") - 1)
+			_dprintf("setup_passwd: unable to write /etc/pam.d/openvpn\n");
+	} else
+		_dprintf("setup_passwd: unable to secure /etc/pam.d\n");
 	create_ovpn_passwd();
 #endif
 
@@ -978,10 +1742,10 @@ void create_passwd(void)
 	/* /etc/shadow */
 	if ((fp = fopen("/etc/shadow", "w")) != NULL) {
 		fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n",
-			http_user, crypt(http_passwd, make_salt(salt, sizeof(salt))));
+			http_user, crypt(http_passwd, make_salt("1", salt, sizeof(salt))));
 		if (*shell_user && *shell_passwd) {
 			fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n",
-				shell_user, crypt(shell_passwd, make_salt(salt, sizeof(salt))));
+				shell_user, crypt(shell_passwd, make_salt("1", salt, sizeof(salt))));
 		}
 #ifdef RTCONFIG_SAMBASRV	//!!TB
 		fprintf(fp, "%s:%s:0:0:99999:7:0:0:\n", smbd_user, "*");
@@ -1020,7 +1784,7 @@ void create_passwd(void)
 #endif
 		);
 		fappend(fp, "/etc/gshadow.custom");
-		fappend(fp, "/jffs/configs/gshadow.add");
+		append_jffs_config_checked(fp, "gshadow");
 		fclose(fp);
 		run_postconf("gshadow","/etc/gshadow");
 		chmod("/etc/gshadow", 0600);
@@ -1041,7 +1805,7 @@ void create_passwd(void)
 		fprintf(fp, "tor:x:65533:65533:tor:/dev/null:/dev/null\n");
 #endif
 		fappend(fp, "/etc/passwd.custom");
-		fappend(fp, "/jffs/configs/passwd.add");
+		append_jffs_config_checked(fp, "passwd");
 		fclose(fp);
 #ifdef RTCONFIG_OPENVPN
 // TODO: figure out if libvpn does anything special here?
@@ -1068,7 +1832,7 @@ void create_passwd(void)
 #endif
 		);
 		fappend(fp, "/etc/group.custom");
-		fappend(fp, "/jffs/configs/group.add");
+		append_jffs_config_checked(fp, "group");
 		fclose(fp);
 		run_postconf("group","/etc/group");
 
@@ -1396,6 +2160,10 @@ void start_dnsmasq(void)
 #endif
 	char buf[sizeof("/rom/etc/resolv.conf")], *path;
 	int n;
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+	char blocklist_config[PATH_MAX];
+	int blocklist_storage, update_blocklist = 0;
+#endif
 
 	TRACE_PT("begin\n");
 
@@ -1403,6 +2171,12 @@ void start_dnsmasq(void)
 		notify_rc_and_wait_2min("start_dnsmasq");
 		return;
 	}
+
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+	/* Validate the list while the running instance still answers queries. */
+	blocklist_storage = prepare_dnsmasq_blocklist(blocklist_config, sizeof(blocklist_config),
+						      &update_blocklist);
+#endif
 
 	stop_dnsmasq();
 
@@ -2106,51 +2880,23 @@ void start_dnsmasq(void)
 	fprintf(fp,"dhcp-name-match=set:wpad-ignore,wpad\n"
 		   "dhcp-ignore-names=tag:wpad-ignore\n");
 
-#ifdef RTCONFIG_DNSSEC
-#ifdef RTCONFIG_DNSPRIVACY
-	if (nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
-		fprintf(fp, "proxy-dnssec\n");
-	} else
-#endif
-	if (nvram_get_int("dnssec_enable")) {
-		fprintf(fp, "trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
-		            "dnssec\n");
-
-		/* If NTP isn't set yet, wait until rc's ntp signals us to start validating time */
-		if (!nvram_get_int("ntp_ready"))
-			fprintf(fp, "dnssec-no-timecheck\n");
-
-		if (nvram_match("dnssec_check_unsigned_x", "0"))
-			fprintf(fp, "dnssec-check-unsigned=no\n");
-	}
-#endif
-	if (nvram_match("dns_norebind", "1"))
-		fprintf(fp, "stop-dns-rebind\n");
-
-	/* Instruct clients like Firefox to not auto-enable DoH */
-	n = nvram_get_int("dns_priv_override");
-	if ((n == 1) ||
-	    (n == 0 && (
-#ifdef RTCONFIG_DNSPRIVACY
-	       nvram_get_int("dnspriv_enable") ||
-#endif
-	       (nvram_get_int("dnsfilter_enable_x") && nvram_get_int("dnsfilter_mode")) )	// DNSFilter enabled in Global mode
-	    )
-	) {
-
-		fprintf(fp, "address=/use-application-dns.net/\n");
-	}
-
-	/* Protect against VU#598349 */
-	fprintf(fp,"dhcp-name-match=set:wpad-ignore,wpad\n"
-		   "dhcp-ignore-names=tag:wpad-ignore\n");
-
 	/* dhcp-script */
 	fprintf(fp, "dhcp-script=/sbin/dhcpc_lease\n");
 #if defined(RTCONFIG_AMAS)
 	fprintf(fp, "script-arp\n");
 #endif
 	fprintf(fp, "edns-packet-max=1232\n");
+
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+	if (*blocklist_config)
+		fprintf(fp, "conf-file=%s\n", blocklist_config);
+	if (blocklist_storage && nvram_get_int("dnsmasq_blocklist_logging")) {
+		fprintf(fp,
+			"log-async=25\n"
+			"log-queries\n"
+			"log-facility=" DNSMASQ_BLOCKLIST_LOG "\n");
+	}
+#endif
 
 	/* close fp move to the last */
 	append_custom_config("dnsmasq.conf",fp);
@@ -2202,6 +2948,11 @@ void start_dnsmasq(void)
 		symlink(path, "/etc/resolv.conf");
 	}
 
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+	if (update_blocklist)
+		update_dnsmasq_blocklist();
+#endif
+
 	TRACE_PT("end\n");
 }
 
@@ -2232,6 +2983,339 @@ void reload_dnsmasq(void)
 	kill_pidfile_s("/var/run/dnsmasq.pid", SIGHUP);
 }
 
+#ifdef RTCONFIG_DNSMASQ_BLOCKLIST
+struct blocklist_allowset {
+	char **names;
+	size_t count;
+};
+
+static int blocklist_name_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void blocklist_allowset_free(struct blocklist_allowset *set)
+{
+	while (set->count)
+		free(set->names[--set->count]);
+	free(set->names);
+	set->names = NULL;
+}
+
+/* Load each "x=/domain/..." allowlist domain once; the list is then probed per entry. */
+static int blocklist_allowset_load(FILE *allow, struct blocklist_allowset *set)
+{
+	char line[512], *p, *end, **names;
+	size_t capacity = 0;
+
+	set->names = NULL;
+	set->count = 0;
+	while (fgets(line, sizeof(line), allow)) {
+		if (!(p = strchr(line, '/')) || !(end = strchr(++p, '/')))
+			continue;
+		*end = '\0';
+		if (set->count == capacity) {
+			capacity = capacity ? capacity * 2 : 64;
+			if (!(names = realloc(set->names, capacity * sizeof(*names))))
+				goto fail;
+			set->names = names;
+		}
+		if (!(set->names[set->count] = strdup(p)))
+			goto fail;
+		set->count++;
+	}
+	if (ferror(allow))
+		goto fail;
+	if (set->count)
+		qsort(set->names, set->count, sizeof(*set->names), blocklist_name_cmp);
+	return 1;
+
+fail:
+	blocklist_allowset_free(set);
+	return 0;
+}
+
+static int dnsmasq_blocklist_allowed(const char *domain, const struct blocklist_allowset *set)
+{
+	return set->count &&
+	       bsearch(&domain, set->names, set->count, sizeof(*set->names), blocklist_name_cmp);
+}
+
+/* Fetch a plain domain list or a precompiled dnsmasq list, skipping anything
+ * in allowlist.conf. */
+static int update_dnsmasq_blocklist_worker(void)
+{
+	char *url = nvram_safe_get("dnsmasq_blocklist_url");
+	char *block_ip = nvram_safe_get("dnsmasq_blocklist_ip");
+	char maxsize[32];
+	char blocklist_dir[PATH_MAX], blocklist_file[PATH_MAX];
+	char download_name[96] = "", new_name[96] = "";
+	char *argv[16];
+	FILE *in = NULL, *out = NULL, *allow = NULL;
+	struct blocklist_allowset allowset = { NULL, 0 };
+	char line[512], *p, *domain, *compiled_end;
+	const char *sink;
+	struct stat list_stat;
+	int dirfd = -1, download_fd = -1, output_fd = -1;
+	int max_domains, count = 0, truncated = 0, write_error = 0, updated = 0;
+	int min_free_kb = nvram_get_int("dnsmasq_blocklist_min_free_kb") ? : 20000;
+
+	if (!nvram_get_int("dnsmasq_blocklist_enable") || !*url)
+		return 0;
+
+	/* Don't attempt a rebuild if memory is already tight, even when swap is active. */
+	if (blocklist_free_kb() >= 0 && blocklist_free_kb() < min_free_kb) {
+		logmessage("dnsmasq_blocklist", "low free memory, skipping blocklist rebuild");
+		return 0;
+	}
+	if (!blocklist_get_paths(blocklist_dir, sizeof(blocklist_dir), blocklist_file, sizeof(blocklist_file))) {
+		logmessage("dnsmasq_blocklist", "no writable USB storage with 220 MB free; skipping update");
+		return 0;
+	}
+	dirfd = blocklist_open_directory(blocklist_dir);
+	if (dirfd < 0) {
+		logmessage("dnsmasq_blocklist", "blocklist directory is not root-owned and private; skipping update");
+		return 0;
+	}
+	if (!blocklist_prepare_file_at(dirfd, "allowlist.conf", 1)) {
+		logmessage("dnsmasq_blocklist", "allowlist is not a root-owned regular file; skipping update");
+		goto done;
+	}
+
+	max_domains = blocklist_effective_max_domains(
+		nvram_get_int("dnsmasq_blocklist_max_domains") ? : 4000000,
+		nvram_get_int("dnsmasq_blocklist_max_domains_noswap") ? : 400000);
+
+	snprintf(maxsize, sizeof(maxsize), "%d", nvram_get_int("dnsmasq_blocklist_max_bytes") ? : 134217728);
+	argv[0] = "/usr/sbin/curl";
+	argv[1] = "-fsSL";
+	argv[2] = "--connect-timeout";
+	argv[3] = "20";
+	argv[4] = "--max-time";
+	argv[5] = "300";
+	argv[6] = "--speed-limit";
+	argv[7] = "1";
+	argv[8] = "--speed-time";
+	argv[9] = "30";
+	argv[10] = "--max-filesize";
+	argv[11] = maxsize;
+	argv[12] = "--output";
+	argv[13] = "-";
+	argv[14] = url;
+	argv[15] = NULL;
+
+	download_fd = blocklist_create_temp_file(dirfd, "blockinglist.download",
+						 download_name, sizeof(download_name));
+	if (download_fd < 0 || !blocklist_download(argv, download_fd) ||
+	    lseek(download_fd, 0, SEEK_SET) < 0 || fstat(download_fd, &list_stat) < 0)
+		goto done;
+	if (list_stat.st_size > DNSMASQ_BLOCKLIST_EXTERNAL_BYTES && !blocklist_external_path(blocklist_dir)) {
+		logmessage("dnsmasq_blocklist", "list exceeds 10 MB and is not on external USB storage");
+		goto done;
+	}
+	in = fdopen(download_fd, "r");
+	if (!in)
+		goto done;
+	download_fd = -1;
+	setvbuf(in, NULL, _IOFBF, DNSMASQ_BLOCKLIST_IO_BUF);
+	output_fd = blocklist_create_temp_file(dirfd, "blockinglist.conf.new",
+					       new_name, sizeof(new_name));
+	if (output_fd < 0 || !(out = fdopen(output_fd, "w")))
+		goto done;
+	output_fd = -1;
+	setvbuf(out, NULL, _IOFBF, DNSMASQ_BLOCKLIST_IO_BUF);
+	allow = blocklist_open_data_file_at(dirfd, "allowlist.conf");
+	if (!allow || !blocklist_allowset_load(allow, &allowset)) {
+		logmessage("dnsmasq_blocklist", "failed to load allowlist; keeping previous list");
+		goto done;
+	}
+	fclose(allow);
+	allow = NULL;
+	sink = *block_ip ? block_ip : "0.0.0.0";
+
+	while (fgets(line, sizeof(line), in)) {
+		/* Strip comments and hosts-file/AdBlock-style decoration down to a bare domain. */
+		if ((p = strchr(line, '\r')) || (p = strchr(line, '\n')))
+			*p = '\0';
+		if ((p = strchr(line, '#')))
+			*p = '\0';
+		domain = line;
+		if (!strncmp(domain, "local=/", 7) || !strncmp(domain, "address=/", 9)) {
+			/* Accept already compiled dnsmasq entries, such as local=/example.com/. */
+			p = strchr(domain, '/') + 1;
+			if (!(compiled_end = strchr(p, '/')))
+				continue;
+			*compiled_end = '\0';
+			if (dnsmasq_blocklist_allowed(p, &allowset)) {
+				*compiled_end = '/';
+				continue;
+			}
+			*compiled_end = '/';
+			if (count >= max_domains) {
+				truncated = 1;
+				break;
+			}
+			fputs(domain, out);
+			putc('\n', out);
+			count++;
+			continue;
+		}
+		if (!strncmp(domain, "||", 2))
+			domain += 2;
+		if ((p = strrchr(domain, ' ')) || (p = strrchr(domain, '\t')))
+			domain = p + 1;
+		if ((p = strchr(domain, '^')) || (p = strchr(domain, '$')))
+			*p = '\0';
+		while (isspace((int)*domain))
+			domain++;
+		if (!*domain || dnsmasq_blocklist_allowed(domain, &allowset))
+			continue;
+		if (count >= max_domains) {
+			truncated = 1;
+			break;
+		}
+		fputs("address=/", out);
+		fputs(domain, out);
+		putc('/', out);
+		fputs(sink, out);
+		putc('\n', out);
+		count++;
+	}
+	blocklist_allowset_free(&allowset);
+	if (ferror(in))
+		write_error = 1;
+	if (fclose(in) != 0)
+		write_error = 1;
+	in = NULL;
+	if (ferror(out))
+		write_error = 1;
+	if (fclose(out) != 0)
+		write_error = 1;
+	out = NULL;
+	if (write_error) {
+		logmessage("dnsmasq_blocklist", "failed to write generated blocklist; keeping previous list");
+		goto done;
+	}
+	if (fstatat(dirfd, new_name, &list_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
+	    list_stat.st_size > DNSMASQ_BLOCKLIST_EXTERNAL_BYTES && !blocklist_external_path(blocklist_dir)) {
+		logmessage("dnsmasq_blocklist", "generated list exceeds 10 MB and is not on external USB storage");
+		goto done;
+	}
+
+	if (truncated)
+		logmessage("dnsmasq_blocklist", "list exceeds %d domains (no swap detected: %s), truncated",
+			max_domains, blocklist_swap_active() ? "raise dnsmasq_blocklist_max_domains" : "add swap to raise this cap");
+
+	/* Refuse to apply a blocklist rebuild if memory is already tight; keep serving the last-known-good list */
+	if (blocklist_free_kb() >= 0 && blocklist_free_kb() < min_free_kb) {
+		logmessage("dnsmasq_blocklist", "low free memory, keeping previous blocklist");
+		goto done;
+	}
+
+	if (renameat(dirfd, new_name, dirfd, "blockinglist.conf") != 0) {
+		logmessage("dnsmasq_blocklist", "failed to publish generated blocklist; keeping previous list");
+		goto done;
+	}
+	updated = 1;
+	/* Validate here, while dnsmasq still serves, so the restart can reuse it. */
+	if (blocklist_prepare_file_at(dirfd, "denylist.conf", 1))
+		blocklist_build_runtime_config(dirfd);
+
+done:
+	blocklist_allowset_free(&allowset);
+	if (in)
+		fclose(in);
+	if (out)
+		fclose(out);
+	if (allow)
+		fclose(allow);
+	if (download_fd >= 0)
+		close(download_fd);
+	if (output_fd >= 0)
+		close(output_fd);
+	if (*download_name)
+		unlinkat(dirfd, download_name, 0);
+	if (*new_name)
+		unlinkat(dirfd, new_name, 0);
+	if (dirfd >= 0)
+		close(dirfd);
+	return updated;
+}
+
+static int dnsmasq_blocklist_worker_lock(void)
+{
+	struct flock lock;
+	int fd = open("/var/lock/dnsmasq_blocklist", O_CREAT | O_RDWR, 0600);
+
+	if (fd < 0)
+		return -1;
+	memset(&lock, 0, sizeof(lock));
+	lock.l_type = F_WRLCK;
+	lock.l_whence = SEEK_SET;
+	if (fcntl(fd, F_SETLK, &lock) < 0) {
+		int err = errno;
+		close(fd);
+		if (err != EACCES && err != EAGAIN)
+			logmessage("dnsmasq_blocklist", "failed to lock blocklist worker: %s", strerror(err));
+		return -1;
+	}
+	return fd;
+}
+
+void update_dnsmasq_blocklist(void)
+{
+	pid_t pid;
+
+	if (!nvram_get_int("dnsmasq_blocklist_enable") || !*nvram_safe_get("dnsmasq_blocklist_url"))
+		return;
+	if (getpid() != 1) {
+		notify_rc("start_dnsmasq_blocklist");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		logmessage("dnsmasq_blocklist", "failed to start blocklist worker: %s", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		sigset_t set;
+		int lockfd, updated, sig;
+
+		/* PID 1's SIGCHLD reaper and blocked mask would steal curl's status and stall its timers. */
+		for (sig = 1; sig < _NSIG; sig++)
+			signal(sig, SIG_DFL);
+		sigemptyset(&set);
+		sigprocmask(SIG_SETMASK, &set, NULL);
+
+		if ((lockfd = dnsmasq_blocklist_worker_lock()) < 0)
+			_exit(0);
+		updated = update_dnsmasq_blocklist_worker();
+		close(lockfd);
+		if (updated) {
+			while (*nvram_safe_get("rc_service"))
+				usleep(100000);
+			/* start_ regenerates before stopping, unlike restart_ which stops first. */
+			notify_rc("start_dnsmasq");
+		}
+		_exit(0);
+	}
+}
+
+/* Count blocked-domain NXDOMAIN hits since the last log rotation and log a summary */
+void dnsmasq_blocklist_count(void)
+{
+	char *argv[] = { "/bin/sh", "-c",
+		"n=$(grep -c ' config .* is NXDOMAIN' " DNSMASQ_BLOCKLIST_LOG " 2>/dev/null || echo 0); "
+		"logger -t dnsmasq_blocklist \"$n domains blocked since last log rotation\"", NULL };
+
+	if (!nvram_get_int("dnsmasq_blocklist_logging"))
+		return;
+
+	_eval(argv, NULL, 0, NULL);
+}
+#endif
+
 int dnsmasq_script_main(int argc, char **argv)
 {
 	// TODO : call function directly
@@ -2241,6 +3325,11 @@ int dnsmasq_script_main(int argc, char **argv)
 
 #if defined(RTCONFIG_AMAS)
 	amaslib_lease_main(argc, argv);
+#endif
+#ifdef CONFIG_BCMWL5
+	/* Only lease changes can change guest ARP bindings (not init, tftp or arp events). */
+	if (argc > 1 && (!strcmp(argv[1], "add") || !strcmp(argv[1], "old") || !strcmp(argv[1], "del")))
+		guest_arp_filter_refresh();
 #endif
 	nmp_get_vendorclass(argc, argv);
 	return 0;
@@ -2417,6 +3506,131 @@ void stop_stubby(void)
 	if (pids("stubby")) {
 		kill_pidfile_tk("/var/run/stubby.pid");
 		unlink("/var/run/stubby.pid");
+	}
+
+	TRACE_PT("end\n");
+}
+#endif
+
+#ifdef RTCONFIG_DNSCRYPT
+#define DNSCRYPT_CONFIG	"/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
+#define DNSCRYPT_CACHE_DIR	"/var/lib/misc/dnscrypt-proxy"
+#define DNSCRYPT_PIDFILE	"/var/run/dnscrypt-proxy.pid"
+
+void start_dnscrypt_proxy(void)
+{
+	char *argv[] = { "/usr/sbin/dnscrypt-proxy", "-config", DNSCRYPT_CONFIG, NULL };
+	FILE *fp;
+	char *nv, *nvp, *name;
+	int pid;
+
+	TRACE_PT("begin\n");
+
+	if (!nvram_get_int("dnscrypt_enable") || !is_routing_enabled())
+		return;
+	if (!nvram_get_int("ntp_ready"))
+		return;
+
+	if (getpid() != 1) {
+		notify_rc("start_dnscrypt");
+		return;
+	}
+
+	if (!pids("haveged"))
+		start_haveged();
+
+	stop_dnscrypt_proxy();
+
+	if (secure_root_config_dir("/etc/dnscrypt-proxy") != 0 ||
+	    secure_root_config_dir(DNSCRYPT_CACHE_DIR) != 0)
+		return;
+
+	if ((fp = open_root_config_file("/etc/dnscrypt-proxy", "dnscrypt-proxy.toml", 0644)) == NULL)
+		return;
+
+	fprintf(fp,
+		"listen_addresses = ['127.0.1.1:53']\n"
+		"max_clients = 100\n"
+		"ipv4_servers = true\n"
+		"ipv6_servers = %s\n"
+		"dnscrypt_servers = true\n"
+		"doh_servers = false\n"
+		"odoh_servers = false\n"
+		"require_dnssec = %s\n"
+		"require_nolog = %s\n"
+		"require_nofilter = true\n"
+		"force_tcp = false\n"
+		"timeout = 5000\n"
+		"cache = true\n"
+		"cache_size = 4096\n"
+		"cert_refresh_delay = 240\n"
+		"cert_ignore_timestamp = true\n"
+		"netprobe_timeout = 60\n"
+		"bootstrap_resolvers = ['1.1.1.1:53', '9.9.9.9:53']\n"
+		"ignore_system_dns = true\n",
+		nvram_get_int("dnscrypt_ipv6") ? "true" : "false",
+		nvram_get_int("dnscrypt_require_dnssec") ? "true" : "false",
+		nvram_get_int("dnscrypt_require_nolog") ? "true" : "false");
+
+	nv = nvram_safe_get("dnscrypt_server_names");
+	if (*nv) {
+		fprintf(fp, "server_names = [");
+		nvp = nv = strdup(nv);
+		while (nvp && (name = strsep(&nvp, ",")) != NULL) {
+			if (*name)
+				fprintf(fp, "%s'%s'", (name != nv) ? ", " : "", name);
+		}
+		free(nv);
+		fprintf(fp, "]\n");
+	}
+
+	/* Official dnscrypt-proxy resolvers/relays list, same source used upstream */
+	fprintf(fp,
+		"[sources.public-resolvers]\n"
+		"urls = ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md', "
+		"'https://download.dnscrypt.info/resolvers-list/v3/public-resolvers.md']\n"
+		"cache_file = '" DNSCRYPT_CACHE_DIR "/public-resolvers.md'\n"
+		"minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'\n"
+		"refresh_delay = 73\n"
+		"prefix = ''\n");
+
+	append_custom_config("dnscrypt-proxy.toml", fp);
+	fclose(fp);
+	use_custom_config("dnscrypt-proxy.toml", DNSCRYPT_CONFIG);
+	run_postconf("dnscrypt-proxy", DNSCRYPT_CONFIG);
+	if (set_root_config_file_mode("/etc/dnscrypt-proxy", "dnscrypt-proxy.toml", 0644) != 0)
+		return;
+
+	/* Go's time package ignores the system localtime file; give it TZ explicitly */
+#ifndef RTCONFIG_AVOID_TZ_ENV
+	time_zone_x_mapping();
+	setenv("TZ", ":/etc/localtime", 1);
+#endif
+
+	pid = 0;
+	_eval(argv, NULL, 0, &pid);
+	if (pid > 0) {
+		if ((fp = fopen(DNSCRYPT_PIDFILE, "w")) != NULL) {
+			fprintf(fp, "%d\n", pid);
+			fclose(fp);
+		}
+	}
+
+	TRACE_PT("end\n");
+}
+
+void stop_dnscrypt_proxy(void)
+{
+	TRACE_PT("begin\n");
+
+	if (getpid() != 1) {
+		notify_rc("stop_dnscrypt");
+		return;
+	}
+
+	if (pids("dnscrypt-proxy")) {
+		kill_pidfile_tk(DNSCRYPT_PIDFILE);
+		unlink(DNSCRYPT_PIDFILE);
 	}
 
 	TRACE_PT("end\n");
@@ -3819,6 +5033,51 @@ void stop_eventd(void)
 }
 #endif /* BCM_EVENTD */
 
+#ifdef CONFIG_BCMWL5
+#define NAS_PREAUTH_CHAIN "NAS_PREAUTH"
+
+static int nas_preauth_add_bss(int idx, int unit, int subunit, void *param)
+{
+	const char *bssid;
+	unsigned char address[6];
+
+	if (!nvram_match(wl_nvname("preauth", unit, subunit), "1"))
+		return 0;
+	bssid = nvram_safe_get(wl_nvname("hwaddr", unit, subunit));
+	if (!ether_atoe(bssid, address))
+		return 0;
+
+	return eval("ebtables", "-t", "filter", "-I", NAS_PREAUTH_CHAIN, "1",
+		"-d", (char *)bssid, "-j", "RETURN");
+}
+
+static int update_nas_preauth_filter(void)
+{
+	eval("ebtables", "-t", "filter", "-N", NAS_PREAUTH_CHAIN);
+	if (eval("ebtables", "-t", "filter", "-F", NAS_PREAUTH_CHAIN) != 0 ||
+	    eval("ebtables", "-t", "filter", "-A", NAS_PREAUTH_CHAIN, "-j", "DROP") != 0 ||
+	    foreach_wif(1, NULL, nas_preauth_add_bss) != 0)
+		goto drop_all;
+	while (eval("ebtables", "-t", "filter", "-D", "INPUT", "-p", "0x88c7",
+		"-j", NAS_PREAUTH_CHAIN) == 0)
+		;
+	if (eval("ebtables", "-t", "filter", "-I", "INPUT", "1", "-p", "0x88c7",
+		"-j", NAS_PREAUTH_CHAIN) == 0)
+		return 0;
+
+drop_all:
+	while (eval("ebtables", "-t", "filter", "-D", "INPUT", "-p", "0x88c7",
+		"-j", NAS_PREAUTH_CHAIN) == 0)
+		;
+	if (eval("ebtables", "-t", "filter", "-I", "INPUT", "1", "-p", "0x88c7",
+		"-j", "DROP") != 0)
+		logmessage("wireless", "unable to install 0x88c7 drop rule; NAS pre-auth traffic may remain exposed");
+	else
+		logmessage("wireless", "selective NAS pre-auth filter unavailable; dropping all 0x88c7 frames");
+	return -1;
+}
+#endif
+
 int
 start_eapd(void)
 {
@@ -3829,6 +5088,9 @@ start_eapd(void)
 	if (!restore_defaults_g) {
 #ifdef RTCONFIG_PORT_BASED_VLAN
 		change_lan_ifnames();
+#endif
+#ifdef CONFIG_BCMWL5
+		update_nas_preauth_filter();
 #endif
 		ret = eval("/bin/eapd");
 	}
@@ -3899,6 +5161,22 @@ stop_visualization_tool(void)
 #endif /* __CONFIG_VISUALIZATION__ */
 #endif
 
+static int secure_networkmap_client_shm(void)
+{
+	int shmid;
+	struct shmid_ds info;
+
+	shmid = shmget((key_t)SHMKEY_LAN, sizeof(CLIENT_DETAIL_INFO_TABLE), 0600 | IPC_CREAT);
+	if (shmid < 0 || shmctl(shmid, IPC_STAT, &info) < 0)
+		return -1;
+	if ((info.shm_perm.mode & 0777) != 0600) {
+		info.shm_perm.mode = (info.shm_perm.mode & ~0777) | 0600;
+		if (shmctl(shmid, IPC_SET, &info) < 0)
+			return -1;
+	}
+	return 0;
+}
+
 //2008.10 magic{
 int start_networkmap(int bootwait)
 {
@@ -3919,6 +5197,10 @@ int start_networkmap(int bootwait)
 #endif
 
 	stop_networkmap();
+	if (secure_networkmap_client_shm() < 0) {
+		fprintf(stderr, "failed to secure networkmap shared memory\n");
+		return -1;
+	}
 
 	if (bootwait)
 		networkmap_argv[1] = "--bootwait";
@@ -4282,7 +5564,8 @@ void write_static_leases(FILE *fp)
 		if ((vstrsep(b, ">", &mac, &ip, &dns, &hostname) < 2))
 			continue;
 
-		if (!ether_atoe(mac, ea))
+		if (strlen(mac) != 17 || strspn(mac, "0123456789abcdefABCDEF:") != 17 ||
+		    !ether_atoe(mac, ea))
 			continue;
 
 		if (dns) {
@@ -4374,6 +5657,89 @@ static int _get_ipv6_addr(const char *ifname, char *ipv6addr, const size_t len)
 }
 #endif
 
+#ifndef RTCONFIG_INADYN
+#define DDNS_CACHE_DIR "/tmp/ddns-private"
+#define DDNS_CACHE_PATH DDNS_CACHE_DIR "/ddns.cache"
+
+static int ddns_cache_open_directory(void)
+{
+	struct stat st;
+	int fd;
+
+	if (mkdir(DDNS_CACHE_DIR, 0700) < 0 && errno != EEXIST)
+		return -1;
+	fd = open(DDNS_CACHE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    st.st_gid != 0 || fchmod(fd, 0700) < 0 || fstat(fd, &st) < 0 ||
+	    (st.st_mode & 07777) != 0700) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int ddns_cache_prepare(void)
+{
+	int dirfd = ddns_cache_open_directory();
+
+	if (dirfd < 0)
+		return 0;
+	close(dirfd);
+	return 1;
+}
+
+int ddns_cache_clear(void)
+{
+	int dirfd = ddns_cache_open_directory();
+	int ret;
+
+	if (dirfd < 0)
+		return 0;
+	ret = unlinkat(dirfd, "ddns.cache", 0);
+	if (ret < 0 && errno == ENOENT)
+		ret = 0;
+	close(dirfd);
+	return ret == 0;
+}
+
+static FILE *ddns_cache_open(int write_cache)
+{
+	struct stat st;
+	int dirfd, fd;
+	FILE *fp;
+
+	dirfd = ddns_cache_open_directory();
+	if (dirfd < 0)
+		return NULL;
+	if (write_cache) {
+		if (unlinkat(dirfd, "ddns.cache", 0) < 0 && errno != ENOENT) {
+			close(dirfd);
+			return NULL;
+		}
+		fd = openat(dirfd, "ddns.cache",
+			    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	} else {
+		fd = openat(dirfd, "ddns.cache", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	}
+	close(dirfd);
+	if (fd < 0)
+		return NULL;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_gid != 0 || st.st_nlink != 1 || fchmod(fd, 0600) < 0 ||
+	    fstat(fd, &st) < 0 ||
+	    (st.st_mode & 0777) != 0600) {
+		close(fd);
+		return NULL;
+	}
+	fp = fdopen(fd, write_cache ? "w" : "r");
+	if (!fp)
+		close(fd);
+	return fp;
+}
+#endif
+
 int
 ddns_updated_main(int argc, char *argv[])
 {
@@ -4384,7 +5750,7 @@ ddns_updated_main(int argc, char *argv[])
 #ifndef RTCONFIG_INADYN
 	FILE *fp;
 
-	if (!(fp=fopen("/tmp/ddns.cache", "r"))) return 0;
+	if (!(fp = ddns_cache_open(0))) return 0;
 
 	fgets(buf, sizeof(buf), fp);
 	fclose(fp);
@@ -4423,7 +5789,7 @@ ddns_updated_main(int argc, char *argv[])
 	if (nvram_match("le_rc_notify", "1")) {
 		nvram_set("le_rc_notify", "0");
 		stop_letsencrypt();
-		start_letsencrypt();
+		start_letsencrypt_safe();
 	}
 #endif
 
@@ -4437,6 +5803,77 @@ ddns_updated_main(int argc, char *argv[])
 	_dprintf("done\n");
 
 	return 0;
+}
+
+static int
+ddns_phddns_directory_open(void)
+{
+	struct stat st;
+	int dirfd;
+
+	if (lstat("/tmp", &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX)))
+		return -1;
+	dirfd = open("/tmp/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dirfd < 0)
+		return -1;
+	if (fstat(dirfd, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    st.st_gid != 0 || (st.st_mode & 0022)) {
+		close(dirfd);
+		return -1;
+	}
+	return dirfd;
+}
+
+static FILE *
+ddns_phddns_config_open(void)
+{
+	struct stat st;
+	FILE *stream;
+	int dirfd, fd, created = 0;
+
+	dirfd = ddns_phddns_directory_open();
+	if (dirfd < 0)
+		return NULL;
+	fd = openat(dirfd, "phddns.conf",
+		    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd >= 0)
+		created = 1;
+	else if (errno == EEXIST)
+		fd = openat(dirfd, "phddns.conf", O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		close(dirfd);
+		return NULL;
+	}
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+	    (!created && st.st_uid != 0) || fchmod(fd, 0600) < 0 ||
+	    fchown(fd, 0, 0) < 0 || fchmod(fd, 0600) < 0 ||
+	    fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_gid != 0 || st.st_nlink != 1 ||
+	    (st.st_mode & 0777) != 0600 || ftruncate(fd, 0) < 0) {
+		close(fd);
+		close(dirfd);
+		return NULL;
+	}
+	close(dirfd);
+	stream = fdopen(fd, "w");
+	if (!stream)
+		close(fd);
+	return stream;
+}
+
+static void
+ddns_phddns_remove_config(void)
+{
+	struct stat st;
+	int dirfd = ddns_phddns_directory_open();
+
+	if (dirfd < 0)
+		return;
+	if (fstatat(dirfd, "phddns.conf", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	    (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_uid == 0)))
+		unlinkat(dirfd, "phddns.conf", 0);
+	close(dirfd);
 }
 
 // TODO: handle wan0 only now
@@ -4460,6 +5897,9 @@ start_ddns(char *caller)
 	int unit, asus_ddns = 0;
 	pid_t pid;
 	int ddns_check_retry = nvram_get_int("ddns_check_retry");
+
+	if (!nvram_get_int("ddns_enable_x") || !nvram_match("ddns_server_x", "WWW.ORAY.COM"))
+		ddns_phddns_remove_config();
 
 	if (!is_routing_enabled())
 		return 0;
@@ -4577,7 +6017,11 @@ start_ddns(char *caller)
 	}
 
 #ifndef RTCONFIG_INADYN
-	snprintf(cache_path, sizeof(cache_path), "/tmp/ddns.cache");
+	snprintf(cache_path, sizeof(cache_path), "%s", DDNS_CACHE_PATH);
+	if (!ddns_cache_prepare()) {
+		logmessage("ddns", "Unable to prepare private cache directory.");
+		return -1;
+	}
 #else
 	snprintf(cache_path, sizeof(cache_path), "/var/cache/inadyn/%s.cache", host);
 #endif
@@ -4716,7 +6160,7 @@ start_ddns(char *caller)
 	}
 
 #ifndef RTCONFIG_INADYN
-	unlink(cache_path);
+	ddns_cache_clear();
 	nvram_unset("ddns_cache");
 	nvram_unset("ddns_ipaddr");
 	nvram_unset("ddns_status");
@@ -4750,7 +6194,7 @@ start_ddns(char *caller)
 		FILE *time_fp;
 		time_t now;
 
-		if((time_fp=fopen(cache_path,"w")))
+		if ((time_fp = ddns_cache_open(1)))
 		{
 			fprintf(time_fp,"%ld,%s",time(&now),wan_ip);
 			fclose(time_fp);
@@ -4759,16 +6203,22 @@ start_ddns(char *caller)
 	} else
 #endif
 	if (asus_ddns == 2) { //Peanuthull DDNS
-		if ((fp = fopen("/etc/phddns.conf", "w")) != NULL) {
+		if ((fp = ddns_phddns_config_open()) != NULL) {
+			int config_ok;
+
 			fprintf(fp, "[settings]\n");
 			fprintf(fp, "szHost = phddns60.oray.net\n");
 			fprintf(fp, "szUserID = %s\n", user);
 			fprintf(fp, "szUserPWD = %s\n", passwd);
 			fprintf(fp, "nicName = %s\n", wan_ifname);
 			fprintf(fp, "szLog = /var/log/phddns.log\n");
-			fclose(fp);
-
-			ret = eval("phddns", "-c", "/etc/phddns.conf", "-d");
+			config_ok = !ferror(fp);
+			if (fclose(fp) != 0)
+				config_ok = 0;
+			if (config_ok)
+				ret = eval("phddns", "-c", "/etc/phddns.conf", "-d");
+			else
+				ddns_phddns_remove_config();
 		}
 	} else
 #ifndef RTCONFIG_INADYN
@@ -4889,9 +6339,10 @@ stop_ddns(void)
 #endif
 	if (pids("phddns"))
 		killall("phddns", SIGINT);
+	ddns_phddns_remove_config();
 	if (nvram_match("ddns_tunbkrnet", "1")) {
-		int evalRet = eval("iptables-restore", "/tmp/filter_rules");
-		rule_apply_checking("services", __LINE__, "/tmp/filter_rules", evalRet);
+		int evalRet = eval("iptables-restore", FIREWALL_RULES("filter_rules"));
+		rule_apply_checking("services", __LINE__, FIREWALL_RULES("filter_rules"), evalRet);
 		run_custom_script("firewall-start", 0, get_wan_ifname(wan_primary_ifunit()), NULL);
 		nvram_unset("ddns_tunbkrnet");
 	}
@@ -6544,6 +7995,34 @@ void start_spectrum(void)
 #endif
 //Ren.E
 
+static int upnp_config_dir_ready(void)
+{
+	struct stat st;
+
+	if (lstat("/etc/upnp", &st) < 0) {
+		if (errno != ENOENT ||
+		    (mkdir("/etc/upnp", 0700) < 0 && errno != EEXIST) ||
+		    lstat("/etc/upnp", &st) < 0)
+			return 0;
+	}
+
+	if (!S_ISDIR(st.st_mode) || st.st_uid != 0)
+		return 0;
+
+	if ((st.st_mode & 0777) != 0700 && chmod("/etc/upnp", 0700) < 0)
+		return 0;
+
+	return 1;
+}
+
+static int upnp_config_file_trusted(const char *path)
+{
+	struct stat st;
+
+	return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+	       st.st_uid == 0 && !(st.st_mode & 022);
+}
+
 // TODO: so far, support wan0 only
 
 void start_upnp(void)
@@ -6556,6 +8035,8 @@ void start_upnp(void)
 	char *nv, *nvp, *b;
 	int upnp_mnp_enable, upnp_port;
 	int unit, httpx_port, cnt;
+	int config_fd;
+	mode_t old_umask;
 #if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
 	FILE *ifp = NULL;
 	char tmpstr[80];
@@ -6600,7 +8081,7 @@ void start_upnp(void)
 	}
 #endif
 	snprintf(prefix, sizeof(prefix), "wan%d_", unit);
-	upnp_mnp_enable = nvram_get_int("upnp_mnp");
+	upnp_mnp_enable = nvram_get_int("upnp_mnp") && !nvram_get_int("upnp_secure");
 
 	if (nvram_get_int(strcat_r(prefix, "upnp_enable", tmp)))
 		run_upnpd = 1;
@@ -6634,11 +8115,18 @@ void start_upnp(void)
 #endif
 
 	if ( run_upnpd ) {
-		mkdir("/etc/upnp", 0777);
-		if (f_exists("/etc/upnp/config.alt")) {
+		old_umask = umask(077);
+		if (!upnp_config_dir_ready()) {
+			umask(old_umask);
+			return;
+		}
+		if (upnp_config_file_trusted("/etc/upnp/config.alt")) {
 			xstart("miniupnpd", "-f", "/etc/upnp/config.alt");
 		} else {
-			if ((f = fopen("/etc/upnp/config", "w")) != NULL) {
+			config_fd = -1;
+			if ((unlink("/etc/upnp/config") == 0 || errno == ENOENT) &&
+			    (config_fd = open("/etc/upnp/config", O_WRONLY | O_CREAT | O_EXCL, 0600)) >= 0 &&
+			    (f = fdopen(config_fd, "w")) != NULL) {
 				char *lanip = nvram_safe_get("lan_ipaddr");
 				char *lanmask = nvram_safe_get("lan_netmask");
 
@@ -6669,6 +8157,7 @@ void start_upnp(void)
 					"enable_nvgfn=%s\n"
 #endif
 					"secure_mode=%s\n"
+					"pcp_allow_thirdparty=%s\n"
 					"upnp_nat_postrouting_chain=PUPNP\n"
 					"upnp_forward_chain=FUPNP\n"
 					"upnp_nat_chain=VUPNP\n"
@@ -6693,13 +8182,14 @@ void start_upnp(void)
 					gfn_mode,
 #endif
 					nvram_get_int("upnp_secure") ? "yes" : "no",	// secure_mode (only forward to self)
+					nvram_get_int("upnp_secure") ? "no" : "yes",	// pcp_allow_thirdparty
 					nvram_get_int("upnp_ssdp_interval"),
 					get_lan_hostname(),
 					"ASUS Wireless Router",
 					"ASUS Wireless Router",
 					get_productid(),
 					nvram_get("serial_no") ? : serial, uuid,
-					"/tmp/upnp.leases");
+					"/etc/upnp/upnp.leases");
 
 				if (nvram_get_int("upnp_clean")) {
 					int interval = nvram_get_int("upnp_clean_interval");
@@ -6865,15 +8355,19 @@ void start_upnp(void)
 					fprintf(f, "ext_ip=%s\n", nvram_safe_get(strcat_r(prefix, "realip_ip", tmp)));
 #endif
 
-				fappend(f, "/etc/upnp/config.custom");
+				if (upnp_config_file_trusted("/etc/upnp/config.custom"))
+					fappend(f, "/etc/upnp/config.custom");
 				append_custom_config("upnp", f);
 
 				fclose(f);
 				use_custom_config("upnp", "/etc/upnp/config");
 				run_postconf("upnp", "/etc/upnp/config");
 				xstart("miniupnpd", "-f", "/etc/upnp/config");
+			} else if (config_fd >= 0) {
+				close(config_fd);
 			}
 		}
+		umask(old_umask);
 	}
 }
 
@@ -7099,13 +8593,16 @@ int generate_mdns_config(void)
 {
 	FILE *fp;
 	char avahi_config[80];
+	char wan_ifname_key[32];
+	char *wan_ifname;
+	int unit;
+	int first_wan_ifname = 1;
 	int ret = 0;
-	char *wan1_ifname;
 
 	sprintf(avahi_config, "%s/%s", AVAHI_CONFIG_PATH, AVAHI_CONFIG_FN);
 
 	/* Generate avahi configuration file */
-	if (!(fp = fopen(avahi_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_CONFIG_PATH, AVAHI_CONFIG_FN, 0644))) {
 		perror(avahi_config);
 		return -1;
 	}
@@ -7123,15 +8620,39 @@ int generate_mdns_config(void)
 #endif
 	fprintf(fp, "use-ipv4=yes\n");
 	fprintf(fp, "use-ipv6=no\n");
-	fprintf(fp, "deny-interfaces=%s", nvram_safe_get("wan0_ifname"));
+	fprintf(fp, "deny-interfaces=");
+	for (unit = WAN_UNIT_FIRST; unit < WAN_UNIT_MAX; ++unit) {
+		snprintf(wan_ifname_key, sizeof(wan_ifname_key), "wan%d_ifname", unit);
+		wan_ifname = nvram_safe_get(wan_ifname_key);
+		if (*wan_ifname) {
+			fprintf(fp, "%s%s", first_wan_ifname ? "" : ",", wan_ifname);
+			first_wan_ifname = 0;
+		}
+	}
+#ifdef RTCONFIG_MULTISERVICE_WAN
+	for (unit = WAN_UNIT_FIRST_MULTISRV_START; unit <= WAN_UNIT_FIRST_MULTISRV_END; ++unit) {
+		snprintf(wan_ifname_key, sizeof(wan_ifname_key), "wan%d_ifname", unit);
+		wan_ifname = nvram_safe_get(wan_ifname_key);
+		if (*wan_ifname) {
+			fprintf(fp, "%s%s", first_wan_ifname ? "" : ",", wan_ifname);
+			first_wan_ifname = 0;
+		}
+	}
 #ifdef RTCONFIG_DUALWAN
-	wan1_ifname = nvram_safe_get("wan1_ifname");
-	if (*wan1_ifname)
-		fprintf(fp, ",%s", wan1_ifname);
+	for (unit = WAN_UNIT_SECOND_MULTISRV_START; unit <= WAN_UNIT_SECOND_MULTISRV_END; ++unit) {
+		snprintf(wan_ifname_key, sizeof(wan_ifname_key), "wan%d_ifname", unit);
+		wan_ifname = nvram_safe_get(wan_ifname_key);
+		if (*wan_ifname) {
+			fprintf(fp, "%s%s", first_wan_ifname ? "" : ",", wan_ifname);
+			first_wan_ifname = 0;
+		}
+	}
+#endif
 #endif
 	fprintf(fp, "\n");
 	fprintf(fp, "ratelimit-interval-usec=1000000\n");
 	fprintf(fp, "ratelimit-burst=1000\n");
+	fprintf(fp, "cache-entries-max=1024\n");
 
 	/* Set [publish] configuration */
 	fprintf(fp, "\n[publish]\n");
@@ -7168,7 +8689,7 @@ int generate_afpd_service_config(void)
 	sprintf(afpd_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_AFPD_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(afpd_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_AFPD_SERVICE_FN, 0644))) {
 		perror(afpd_service_config);
 		return -1;
 	}
@@ -7203,7 +8724,7 @@ int generate_adisk_service_config(void)
 	sprintf(adisk_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ADISK_SERVICE_FN);
 
 	/* Generate adisk service configuration file */
-	if (!(fp = fopen(adisk_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ADISK_SERVICE_FN, 0644))) {
 		perror(adisk_service_config);
 		return -1;
 	}
@@ -7235,7 +8756,7 @@ int generate_itune_service_config(void)
 	sprintf(itune_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ITUNE_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(itune_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ITUNE_SERVICE_FN, 0644))) {
 		perror(itune_service_config);
 		return -1;
 	}
@@ -7271,7 +8792,7 @@ int generate_alexa_config(void)
 	sprintf(alexa_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN);
 
 	/* Generate afpd service configuration file */
-	if (!(fp = fopen(alexa_service_config, "w"))) {
+	if (!(fp = open_root_config_file(AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN, 0644))) {
 		perror(alexa_service_config);
 		return -1;
 	}
@@ -7318,8 +8839,9 @@ int start_mdns(void)
 #if defined(RTCONFIG_ALEXA)
 	sprintf(alexa_service_config, "%s/%s", AVAHI_SERVICES_PATH, AVAHI_ALEXA_SERVICE_FN);
 #endif
-	mkdir_if_none(AVAHI_CONFIG_PATH);
-	mkdir_if_none(AVAHI_SERVICES_PATH);
+	if (secure_root_config_dir(AVAHI_CONFIG_PATH) != 0 ||
+	    secure_root_config_dir(AVAHI_SERVICES_PATH) != 0)
+		return -1;
 
 	generate_mdns_config();
 #if defined(RTCONFIG_ALEXA)
@@ -7812,9 +9334,9 @@ void start_uam_srv()
 	}
 
 	/* lighttpd directory */
-	mkdir_if_none("/tmp/uamsrv");
-	mkdir_if_none("/tmp/uamsrv/www");
-	mkdir_if_none("/tmp/uamsrv/www/USB");
+	mkdir_if_none_mode("/tmp/uamsrv", 0777);
+	mkdir_if_none_mode("/tmp/uamsrv/www", 0777);
+	mkdir_if_none_mode("/tmp/uamsrv/www/USB", 0777);
 	chmod("/tmp/uamsrv/www", 0777);
 
 	/* copy web page to lighttpd dir */
@@ -8733,8 +10255,8 @@ void start_radiusd(void)
 			return;
 		}
 
-		mkdir_if_none("/var/run/radiusd");
-		mkdir_if_none("/var/log/radius");
+		mkdir_if_none_mode("/var/run/radiusd", 0777);
+		mkdir_if_none_mode("/var/log/radius", 0777);
 
 		radiusd_updateDB();
 		if (!pids("radiusd")) {
@@ -10141,8 +11663,8 @@ void start_CP(void)
 	nv = nvp = strdup(nvram_safe_get("captive_portal_adv_profile"));
         if (nv) {
 		   //prevent uam server not start yet
-		   mkdir_if_none("/tmp/uamsrv");
-		   mkdir_if_none("/tmp/uamsrv/www");
+		   mkdir_if_none_mode("/tmp/uamsrv", 0777);
+		   mkdir_if_none_mode("/tmp/uamsrv/www", 0777);
 		   chmod("/tmp/uamsrv/www", 0777);
 
                    while ((b = strsep(&nvp, "<")) != NULL) {
@@ -10291,8 +11813,8 @@ void start_chilli(void)
 	nv = nvp = strdup(nvram_safe_get("captive_portal"));
         if (nv) {
 		   //prevent uam server not start yet
-		   mkdir_if_none("/tmp/uamsrv");
-		   mkdir_if_none("/tmp/uamsrv/www");
+		   mkdir_if_none_mode("/tmp/uamsrv", 0777);
+		   mkdir_if_none_mode("/tmp/uamsrv/www", 0777);
 		   chmod("/tmp/uamsrv/www", 0777);
 
               while ((b = strsep(&nvp, "<")) != NULL) {
@@ -10533,7 +12055,7 @@ setup_nc_event_conf()
 	int  bufsize;
 	int  i;
 
-	mkdir_if_none(NOTIFY_CENTER_TEMP_DIR);
+	mkdir_if_none_mode(NOTIFY_CENTER_TEMP_DIR, 0777);
 	/* Setting Default Config */
 	if (!strcmp(nvram_safe_get("nc_setting_conf"), "")) {
 		memset(setConf, 0, sizeof(setConf));
@@ -10821,7 +12343,7 @@ start_services(void)
 	start_cron();
 #endif
 #ifdef RTCONFIG_LETSENCRYPT
-	start_letsencrypt();
+	start_letsencrypt_safe();
 #endif
 #if defined(RTCONFIG_OPENVPN) && defined(RTCONFIG_TPVPN)
 	tpvpn_gen_hma_list();
@@ -12141,7 +13663,7 @@ static void uploader_config(void)
 {
 
 	// /* uploader directory */
-	mkdir_if_none("/tmp/diag_db_cloud");
+	mkdir_if_none_mode("/tmp/diag_db_cloud", 0777);
 	// chmod("/tmp/diag_db_cloud", 0777);
 	mkdir_if_none("/tmp/diag_db_cloud/upload");
 	chmod("/tmp/diag_db_cloud/upload", 0777);
@@ -12698,7 +14220,7 @@ void factory_reset(void)
 	nvram_set_int("led_status", LED_FACTORY_RESET);
 #endif
 	g_reboot = 1;
-	f_write_string("/tmp/reboot", "1", 0, 0);
+	rc_reboot_flag_set();
 #ifdef RTCONFIG_REALTEK
 /* [MUST] : Need to Clarify ... */
 	set_led(LED_BLINK_SLOW, LED_BLINK_SLOW);
@@ -13143,7 +14665,7 @@ again:
 		}
 
 		g_reboot = 1;
-		f_write_string("/tmp/reboot", "1", 0, 0);
+		rc_reboot_flag_set();
 
 #ifdef RTCONFIG_HND_ROUTER_AX
 		nvram_set_int("wlready", 0);
@@ -13255,9 +14777,18 @@ again:
 		int ate_upgrade_reboot;
 		int ate_upgrade_reset;
 		int ate_upgrade_bootnew;
+		int stop_commit;
 		char upgrade_file[64] = "/tmp/linux.trx";
 
-		int stop_commit;
+		if (action & RC_SERVICE_START) {
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+			if (!httpd_upgrade_spool_present() || !httpd_upgrade_spool_valid()) {
+				_dprintf("upgrade_ate: refusing firmware without a valid private spool\n");
+				goto skip;
+			}
+#endif
+		}
+
 		stop_commit = nvram_get_int(ASUS_STOP_COMMIT);
 		if(stop_commit == 0) {
 			nvram_set(ASUS_STOP_COMMIT, "1");	/* NOT TO COMMIT when FW Writting */
@@ -13265,7 +14796,7 @@ again:
 		}
 
 		g_upgrade = 1;
-		f_write_string("/tmp/upgrade", "1", 0, 0);
+		rc_upgrade_flag_set();
 
 #ifdef RTCONFIG_SMALL_FW_UPDATE
 		snprintf(upgrade_file,sizeof(upgrade_file),"/tmp/mytmpfs/linux.trx");
@@ -13303,6 +14834,11 @@ again:
 #endif
 			goto skip;
 		}
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+		if (action & RC_SERVICE_START)
+			strlcpy(upgrade_file, HTTPD_UPGRADE_IMAGE, sizeof(upgrade_file));
+#endif
 
 		if(action & RC_SERVICE_STOP) {
 			if ((fp = fopen("/tmp/ate_upgrade_state", "w")) != NULL) {
@@ -13345,16 +14881,14 @@ again:
 			}
 
 #if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
-#ifndef RTCONFIG_ERPTEST
-			stop_usb();
-#else
-			stop_usb(0);
-#endif
+			stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 			stop_usbled();
 #endif
-			remove_storage_main(1);
-			remove_usb_module();
+			if (remove_storage_main(1))
+				logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+			else
+				remove_usb_module();
 #endif
 
 #endif
@@ -13468,16 +15002,14 @@ again:
 				modprobe_r("wl");
 #ifdef RTCONFIG_USB
 #if defined(RTN53)
-#ifndef RTCONFIG_ERPTEST
-				stop_usb();
-#else
-				stop_usb(0);
-#endif
+				stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 				stop_usbled();
 #endif
-				remove_storage_main(1);
-				remove_usb_module();
+				if (remove_storage_main(1))
+					logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+				else
+					remove_usb_module();
 #endif
 #endif
 #endif
@@ -13572,6 +15104,13 @@ again:
 				if(!nvram_match("temproot_task", "upgrade"))
 #endif
 				unlink(upgrade_file);
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (strcmp(upgrade_file, HTTPD_UPGRADE_IMAGE) == 0) {
+					unlink(HTTPD_UPGRADE_DIRECTORY "/tcfw.bin");
+					unlink(HTTPD_UPGRADE_DIRECTORY "/ras.bin");
+					unlink(HTTPD_UPGRADE_IDENTITY);
+				}
+#endif
 
 				if(ate_upgrade_reset) {
 					_dprintf("[ATE] Reset Default...\n");
@@ -13627,6 +15166,13 @@ again:
 	}
 	else if(strcmp(script, "upgrade") == 0) {
 		int stop_commit;
+		#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+		if ((action & RC_SERVICE_START) &&
+		    (!httpd_upgrade_spool_present() || !httpd_upgrade_spool_valid())) {
+			_dprintf("upgrade: refusing missing or invalid private firmware spool before service stop\n");
+			goto skip;
+		}
+		#endif
 		restore_config_before_firmware_downgrade();
 		stop_commit = nvram_get_int(ASUS_STOP_COMMIT);
 		if(stop_commit == 0) {
@@ -13634,13 +15180,48 @@ again:
 			wait_action_idle(10);
 		}
 		if(action&RC_SERVICE_STOP) {
+#ifdef RTCONFIG_USB
+			nvram_unset("upgrade_usb_error");
+#if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
+			stop_dnsmasq();
+#if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
+			stop_app();
+#endif
+			if (remove_storage_main(1)) {
+				logmessage("usb", "Firmware upgrade refused; USB swap or filesystem could not be stopped safely");
+				restart_nas_services(0, 1, 0);
+#if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
+				start_app();
+#endif
+				start_dnsmasq();
+				run_custom_script("service-event", 120, "start", "upgrade");
+				nvram_set("upgrade_usb_error", "1");
+				if (stop_commit == 0)
+					nvram_unset(ASUS_STOP_COMMIT);
+				run_custom_script("service-event-end", 0, "start", "upgrade");
+				nvptr = NULL;
+				goto skip;
+			}
+			if (get_model() == MODEL_RTAC53U){
+				eval("wlconf", "eth1", "down");
+				eval("wlconf", "eth2", "down");
+				modprobe_r("wl_high");
+				modprobe_r("wl");
+			}
+			stop_usb_program(0);
+#ifndef RTCONFIG_NO_USBPORT
+			stop_usbled();
+#endif
+			remove_usb_module();
+#endif
+#endif
 #ifdef RTCONFIG_RGBLED
 			RGB_LED_STATUS_T rgb_cfg;
 			__nv_to_rgb("0,0,0,6,-2,0", &rgb_cfg);
 			aura_rgb_led(ROUTER_AURA_SET, &rgb_cfg, 0, 0);
 #endif
 			g_upgrade = 1;
-			f_write_string("/tmp/upgrade", "1", 0, 0);
+			rc_upgrade_flag_set();
 #ifdef RTCONFIG_HND_ROUTER_AX
 			nvram_set_int("wlready", 0);
 #endif
@@ -13657,10 +15238,6 @@ again:
 			eval("/usr/sbin/modem_status.sh", "bytes+");
 #endif
 
-#ifdef RTCONFIG_USB
-			eval("/sbin/ejusb", "-1", "0");
-			logmessage("usb", "USB is ejected");
-#endif
 		   if(!(nvram_match("webs_state_flag", "1") && nvram_match("webs_state_upgrade", "0")))
 			stop_wanduck();
 
@@ -13676,28 +15253,6 @@ again:
 #endif
 #if defined(RTN56U)
 			stop_if_misc();
-#endif
-#ifdef RTCONFIG_USB
-			/* fix upgrade fail issue : remove wl_high before rmmod ehci_hcd */
-			if (get_model() == MODEL_RTAC53U){
-				eval("wlconf", "eth1", "down");
-				eval("wlconf", "eth2", "down");
-				modprobe_r("wl_high");
-				modprobe_r("wl");
-			}
-
-#if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
-#ifndef RTCONFIG_ERPTEST
-			stop_usb();
-#else
-			stop_usb(0);
-#endif
-#ifndef RTCONFIG_NO_USBPORT
-			stop_usbled();
-#endif
-			remove_storage_main(1);
-			remove_usb_module();
-#endif
 #endif
 			remove_conntrack();
 			stop_udhcpc(-1);
@@ -13727,6 +15282,17 @@ again:
 			int sw = 0, r;
 			char upgrade_file[64] = "/tmp/linux.trx";
 			char *webs_state_info = nvram_safe_get("webs_state_info_am");
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+			int secure_upgrade = httpd_upgrade_spool_present() &&
+				httpd_upgrade_spool_valid();
+
+			if (!secure_upgrade) {
+				_dprintf("upgrade: refusing missing or invalid private firmware spool\n");
+				upgrade_abort_invalid_spool(stop_commit);
+				goto skip;
+			}
+			strlcpy(upgrade_file, HTTPD_UPGRADE_IMAGE, sizeof(upgrade_file));
+#endif
 
 #ifdef RTCONFIG_SMALL_FW_UPDATE
 			snprintf(upgrade_file,sizeof(upgrade_file),"/tmp/mytmpfs/linux.trx");
@@ -13758,6 +15324,13 @@ again:
 
 			/* flash it if exists */
 			if (f_exists(upgrade_file)) {
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before validation\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
+				}
+#endif
 				pre_firmware_upgrade(upgrade_file);
 #ifdef RTCONFIG_CONCURRENTREPEATER
 #ifdef RPAC68U
@@ -13779,16 +15352,14 @@ again:
 				modprobe_r("wl");
 #ifdef RTCONFIG_USB
 #if defined(RTN53)
-#ifndef RTCONFIG_ERPTEST
-				stop_usb();
-#else
-				stop_usb(0);
-#endif
+				stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 				stop_usbled();
 #endif
-				remove_storage_main(1);
-				remove_usb_module();
+				if (remove_storage_main(1))
+					logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+				else
+					remove_usb_module();
 #endif
 #endif
 #endif
@@ -13820,6 +15391,13 @@ again:
 					_dprintf("%s, stop and chk new root for %d seconds.\n", __func__, chk_time);
 					sleep(chk_time);
 				}
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before flash\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
+				}
+#endif
 #ifdef RTCONFIG_DUAL_TRX
 				/* If boot from 2nd firmware, write to 1st firmware first. */
 				select_upgrade_fw_order(fwpart);
@@ -13830,6 +15408,14 @@ again:
 						eval("mtd-write2", upgrade_file, "linux2");
 					else
 						eval("mtd-write", "-i", upgrade_file, "-d", fwpart[1]);
+				}
+#endif
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before flash\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
 				}
 #endif
 
@@ -13895,6 +15481,13 @@ again:
 					modprobe_r("ecm");
 #endif
 				unlink(upgrade_file);
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade) {
+					unlink(HTTPD_UPGRADE_DIRECTORY "/tcfw.bin");
+					unlink(HTTPD_UPGRADE_DIRECTORY "/ras.bin");
+					unlink(HTTPD_UPGRADE_IDENTITY);
+				}
+#endif
 				if (sw) {
 					_dprintf("switch to temp rootfilesystem..\n");
 					if (!(r = switch_root(TMP_ROOTFS_MNT_POINT))) {
@@ -15457,19 +17050,11 @@ check_ddr_done:
 	{
 		if(action&RC_SERVICE_STOP) stop_uam_srv();
 		if(action&RC_SERVICE_START) start_uam_srv();
-	}
-#endif
-#ifdef RTCONFIG_FREERADIUS
-	else if (strcmp(script, "radiusd") == 0)
 	{
 		if(action&RC_SERVICE_STOP) stop_radiusd();
 		if(action&RC_SERVICE_START) start_radiusd();
 	}
-#endif
-#ifdef RTCONFIG_WEBDAV
-	else if (strcmp(script, "webdav") == 0)
-	{
-		if(action & RC_SERVICE_STOP){
+	}
 			stop_webdav();
 		}
 		if(action & RC_SERVICE_START) {
@@ -17781,7 +19366,7 @@ start_write_smb_conf();
 			        sprintf(upload_value, "%s",
                                       nvram_safe_get("ca_manage_upload_ca"));
 
-                                if((fp = fopen(file_path, "w")) != NULL) {
+								if((fp = rc_ipsec_cert_open(file_path)) != NULL) {
                                     fprintf(fp, "%s", upload_value);
                                     fclose(fp);
                                 }
@@ -17800,7 +19385,7 @@ start_write_smb_conf();
                                         filename);
                                 sprintf(upload_value, "%s",
                                 nvram_safe_get("ca_manage_upload_private_key"));
-                                if((fp = fopen(file_path, "w")) != NULL) {
+								if((fp = rc_ipsec_cert_open(file_path)) != NULL) {
                                     fprintf(fp, "%s", upload_value);
                                     fclose(fp);
                                 }
@@ -17818,7 +19403,7 @@ start_write_smb_conf();
                                 DBG(("file_path: %s\n", file_path));
                                 DBG(("verify code: %s\n",
                                      nvram_safe_get("ca_manage_profile")));
-                                if((fp = fopen(file_path, "w")) != NULL) {
+								if((fp = rc_ipsec_cert_open(file_path)) != NULL) {
                                     //fprintf(fp, "%s", upload_value);
                                     fwrite(upload_value, sizeof(char),
                                            sizeof(char) * SZ_MAX, fp);
@@ -17852,6 +19437,16 @@ start_write_smb_conf();
 		if(action & RC_SERVICE_STOP) stop_quagga();
 		if(action & RC_SERVICE_START) start_quagga();
 	}
+#ifdef RTCONFIG_FRR
+	else if (strcmp(script, "start_frr") == 0)
+	{
+		start_frr();
+	}
+	else if (strcmp(script, "stop_frr") == 0)
+	{
+		stop_frr();
+	}
+#endif
 #endif
 #ifdef RTCONFIG_CAPTIVE_PORTAL
 	else if (strcmp(script, "uam_srv") == 0)
@@ -17902,7 +19497,7 @@ start_write_smb_conf();
 	else if (strcmp(script, "letsencrypt") == 0)
 	{
 		if(action & RC_SERVICE_STOP) stop_letsencrypt();
-		if(action & RC_SERVICE_START) start_letsencrypt();
+		if(action & RC_SERVICE_START) start_letsencrypt_safe();
 	}
 #endif
 #ifdef RTCONFIG_SOFTWIRE46
@@ -19297,10 +20892,6 @@ _dprintf("nat_rule: the nat rule file was not ready. wait %d seconds...\n", retr
 	_dprintf("%s: apply the nat_rules (%s) state %d ret %d\n", __FUNCTION__, fn, nat_state, ret);
 	rule_apply_checking("services", __LINE__, NAT_RULES, ret);
 
-#ifdef RTCONFIG_OPENVPN
-//	run_ovpn_fw_nat_scripts();
-#endif
-
 	if (ret != 0)
 		return nvram_get_int("nat_state");
 
@@ -19572,8 +21163,7 @@ firmware_check_main(int argc, char *argv[])
 #ifdef RTCONFIG_DSL_REMOTE
 #ifdef RTCONFIG_RALINK
 #else
-	int isTcFwExist = 0;
-	isTcFwExist = separate_tc_fw_from_trx(argv[1]);
+	int tc_fw_result = check_tc_firmware_image(argv[1]);
 #endif
 #endif
 
@@ -19581,7 +21171,11 @@ firmware_check_main(int argc, char *argv[])
 	fw_check_pre();
 #endif
 
-	if(!check_imagefile(argv[1])) {
+	if(!check_imagefile(argv[1])
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_RALINK)
+	   && tc_fw_result == 0
+#endif
+	  ) {
 		_dprintf("FW OK\n");
 		nvram_set("firmware_check", "1");
 	}
@@ -19593,12 +21187,9 @@ firmware_check_main(int argc, char *argv[])
 #ifdef RTCONFIG_DSL_REMOTE
 #ifdef RTCONFIG_RALINK
 #else
-	if(isTcFwExist) {
-		if(check_tc_firmware_crc()) // return 0 when pass
-		{
-			_dprintf("FW Fail\n");
-			nvram_set("firmware_check", "0");
-		}
+	if (tc_fw_result != 0) {
+		_dprintf("FW Fail\n");
+		nvram_set("firmware_check", "0");
 	}
 #endif
 #endif
@@ -20105,9 +21696,19 @@ void start_ecoguard(void)
 
 int service_main(int argc, char *argv[])
 {
-	if (argc != 2) usage_exit(argv[0], "<action_service>");
-	notify_rc(argv[1]);
-	printf("\nDone.\n");
+	char action_service[64];
+
+	if (argc == 2)
+		notify_rc(argv[1]);
+	else if (argc == 3) {
+		if (snprintf(action_service, sizeof(action_service), "%s_%s", argv[2], argv[1]) >= sizeof(action_service))
+			usage_exit(argv[0], "<action_service> | <service> <action>");
+		notify_rc(action_service);
+	}
+	else
+		usage_exit(argv[0], "<action_service> | <service> <action>");
+
+	printf("\nRequest queued.\n");
 	return 0;
 }
 

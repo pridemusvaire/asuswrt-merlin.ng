@@ -336,14 +336,20 @@ int squashfs_read_metadata(struct super_block *sb, void *buffer,
 	int bytes, copied = length;
 	struct squashfs_cache_entry *entry;
 
+	if (length < 0)
+		return -EIO;
+
 	TRACE("Entered squashfs_read_metadata [%llx:%x]\n", *block, *offset);
 
 	while (length) {
 		entry = squashfs_cache_get(sb, msblk->block_cache, *block, 0);
-		if (entry->error)
-			return entry->error;
-		else if (*offset >= entry->length)
-			return -EIO;
+		if (entry->error) {
+			bytes = entry->error;
+			goto metadata_error;
+		} else if (*offset >= entry->length) {
+			bytes = -EIO;
+			goto metadata_error;
+		}
 
 		bytes = squashfs_copy_data(buffer, entry, *offset, length);
 		if (buffer)
@@ -360,6 +366,10 @@ int squashfs_read_metadata(struct super_block *sb, void *buffer,
 	}
 
 	return copied;
+
+metadata_error:
+	squashfs_cache_put(entry);
+	return bytes;
 }
 
 

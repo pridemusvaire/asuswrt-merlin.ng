@@ -108,12 +108,48 @@ void GetPhyStatus_rtk(int *states);
 #define SI_WL_QUERY_AUTHE 2
 #define SI_WL_QUERY_AUTHO 3
 
+static int websWriteJsonString(webs_t wp, const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+	int ret = websWrite(wp, "\"");
+
+	for (; *p; p++) {
+		if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+			ret += websWrite(wp, p[2] == 0xa8 ? "\\u2028" : "\\u2029");
+			p += 2;
+			continue;
+		}
+
+		switch (*p) {
+		case '"': ret += websWrite(wp, "\\\""); break;
+		case '\\': ret += websWrite(wp, "\\\\"); break;
+		case '/': ret += websWrite(wp, "\\/"); break;
+		case '<': ret += websWrite(wp, "\\u003c"); break;
+		case '>': ret += websWrite(wp, "\\u003e"); break;
+		case '&': ret += websWrite(wp, "\\u0026"); break;
+		case '\b': ret += websWrite(wp, "\\b"); break;
+		case '\f': ret += websWrite(wp, "\\f"); break;
+		case '\n': ret += websWrite(wp, "\\n"); break;
+		case '\r': ret += websWrite(wp, "\\r"); break;
+		case '\t': ret += websWrite(wp, "\\t"); break;
+		default:
+			if (*p < 0x20)
+				ret += websWrite(wp, "\\u%04x", *p);
+			else
+				ret += websWrite(wp, "%c", *p);
+		}
+	}
+
+	return ret + websWrite(wp, "\"");
+}
+
 
 int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 {
 	char *type;
 	char result[2048];
 	int retval = 0;
+	int json_result = 0;
 	struct sysinfo sys;
 	char *tmp;
 
@@ -182,7 +218,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 #else
                                 tmp = strstr(buffer, "system type");
                                 if (tmp)
-                                        sscanf(tmp, "system type  :  %[^\n]", result);
+                                        sscanf(tmp, "system type  :  %2047[^\n]", result);
 #endif
 				free(buffer);
 			}
@@ -212,7 +248,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 			{
 				tmp = nvram_safe_get("clkfreq");
 				if (*tmp)
-					sscanf(tmp,"%[^,]s", result);
+					sscanf(tmp,"%2047[^,]s", result);
 				else
 					strcpy(result, "???");
 			}
@@ -340,15 +376,17 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 				fclose(fp);
 			}
 		} else if(strcmp(type,"conn.active") == 0) {
-			char buf[256];
+			char buf[256], proto[20];
 			FILE* fp;
 			unsigned int established = 0;
 
 			fp = fopen("/proc/net/nf_conntrack", "r");
 			if (fp) {
 				while (fgets(buf, sizeof(buf), fp) != NULL) {
-				if (strstr(buf,"ESTABLISHED") || ((strstr(buf,"udp")) && (strstr(buf,"ASSURED"))))
-					established++;
+					strlcpy(proto, buf, sizeof(proto));
+					if ((strstr(proto, "tcp") && strstr(buf, "ESTABLISHED")) ||
+					    (strstr(proto, "udp") && strstr(buf, "ASSURED")))
+						established++;
 				}
 				fclose(fp);
 			}
@@ -390,16 +428,16 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 
 		} else if(strncmp(type,"driver_version",14) == 0 ) {
 			int radio = 0;
-			char buf[32], buf2[64];
+			char buf[32], buf2[256], output_path[64];
 
 			sscanf(type,"driver_version.%d", &radio);
 			sprintf(buf, "wl%d_ifname", radio);
 			tmp = nvram_safe_get(buf);
-			if (*tmp) {
-				snprintf(buf2, sizeof (buf2), "/usr/sbin/wl -i %s ver >/tmp/output.txt", tmp);
+			if (*tmp && httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+				snprintf(buf2, sizeof(buf2), "/usr/sbin/wl -i %s ver > %s", tmp, output_path);
 				system(buf2);
 
-				char *buffer = read_whole_file("/tmp/output.txt");
+				char *buffer = read_whole_file(output_path);
 
 				if (buffer) {
 					if ((tmp = strstr(buffer, "\n")))
@@ -409,7 +447,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 					replace_char(result, '\n', ' ');
 					free(buffer);
 				}
-				unlink("/tmp/output.txt");
+				unlink(output_path);
 			}
 #ifdef RTCONFIG_QTN
                 } else if(strcmp(type,"qtn_version") == 0 ) {
@@ -421,21 +459,24 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 #if defined(RTCONFIG_CFEZ)
 			snprintf(result, sizeof result, "%s", nvram_get("bl_version"));
 #else
-			system("cat /dev/mtd0ro | grep bl_version >/tmp/output.txt");
-			char *buffer = read_whole_file("/tmp/output.txt");
-
 			strcpy(result,"Unknown");	// Default
-			if (buffer) {
-				tmp = strstr(buffer, "bl_version=");
+			char output_path[64], command[128];
+			if (httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+				snprintf(command, sizeof(command), "cat /dev/mtd0ro | grep bl_version > %s", output_path);
+				system(command);
+				char *buffer = read_whole_file(output_path);
+				if (buffer) {
+					tmp = strstr(buffer, "bl_version=");
 
-				if (tmp) {
-					sscanf(tmp, "bl_version=%s", result);
-				} else {
-					snprintf(result, sizeof result, "%s", nvram_get("bl_version"));
+					if (tmp) {
+						sscanf(tmp, "bl_version=%s", result);
+					} else {
+						snprintf(result, sizeof result, "%s", nvram_get("bl_version"));
+					}
+					free(buffer);
 				}
-				free(buffer);
+				unlink(output_path);
 			}
-			unlink("/tmp/output.txt");
 #endif
 		} else if(strncmp(type,"pid",3) ==0 ) {
 			char service[32];
@@ -467,7 +508,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 						nvram_set(buf, "no Internet traffic");
 					} else if (!strlen(nvram_safe_get(buf))) {
 						sprintf(buf, "%d", instance);
-						eval("/usr/sbin/gettunnelip.sh", buf);
+						eval("/usr/sbin/gettunnelip.sh", buf, "openvpn", (nvram_get_int("vpn_stun") ? "stun" :"http"));
 					}
 				}
 				close(fd);
@@ -476,6 +517,7 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 		} else if(strncmp(type,"vpnstatus",9) == 0 ) {
 			int num = 0;
 			char service[10], buf[256];
+			json_result = 1;
 
 			sscanf(type,"vpnstatus.%9[^.].%d", service, &num);
 
@@ -502,6 +544,34 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 					}
 				}
 			}
+		} else if(strncmp(type,"openconnect_status",18) == 0 ) {
+#ifdef RTCONFIG_OPENCONNECT
+			int num = 0;
+			char buf[256];
+
+			sscanf(type,"openconnect_status.%d", &num);
+
+			if (num > 0 && num <= 2)
+			{
+				snprintf(buf, sizeof(buf), "openconnect_client%d", num);
+				if (pidof(buf) > 0) {
+					// Return status information from NVRAM
+					char state_var[64], errno_var[64], server_var[64], protocol_var[64];
+					snprintf(state_var, sizeof(state_var), "openconnect_client%d_state", num);
+					snprintf(errno_var, sizeof(errno_var), "openconnect_client%d_errno", num);
+					snprintf(server_var, sizeof(server_var), "openconnect_client%d_server", num);
+					snprintf(protocol_var, sizeof(protocol_var), "openconnect_client%d_protocol", num);
+					
+					snprintf(result, sizeof(result), "state=%s>errno=%s>server=%s>protocol=%s",
+						nvram_safe_get(state_var),
+						nvram_safe_get(errno_var),
+						nvram_safe_get(server_var),
+						nvram_safe_get(protocol_var));
+				} else {
+					strcpy(result, "stopped");
+				}
+			}
+#endif
 		} else if(strcmp(type,"ethernet.rtk") == 0 ) {
 #ifdef RTCONFIG_EXT_RTL8365MB
 			int states[4];
@@ -525,57 +595,71 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 		} else if(strcmp(type,"ethernet") == 0 ) {
 #ifndef HND_ROUTER
 			int len, j;
+			char output_path[64], command[128];
 
-			system("/usr/sbin/robocfg showports >/tmp/output.txt");
+			char *buffer = NULL;
+			if (httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+				snprintf(command, sizeof(command), "/usr/sbin/robocfg showports > %s", output_path);
+				system(command);
+				buffer = read_whole_file(output_path);
+				if (buffer) {
+					len = strlen(buffer);
 
-			char *buffer = read_whole_file("/tmp/output.txt");
-			if (buffer) {
-				len = strlen(buffer);
-
-				for (j=0; (j < len); j++) {
-					if (buffer[j] == '\n') buffer[j] = '>';
-				}
+					for (j=0; (j < len); j++) {
+						if (buffer[j] == '\n') buffer[j] = '>';
+					}
 #ifdef RTCONFIG_QTN
-				j = GetPhyStatus_qtn();
-				snprintf(result, sizeof result, (j > 0 ? "%sPort 10: %dFD enabled stp: none vlan: 1 jumbo: off mac: 00:00:00:00:00:00>" :
-							 "%sPort 10: DOWN enabled stp: none vlan: 1 jumbo: off mac: 00:00:00:00:00:00>"),
+					j = GetPhyStatus_qtn();
+					snprintf(result, sizeof result, (j > 0 ? "%sPort 10: %dFD enabled stp: none vlan: 1 jumbo: off mac: 00:00:00:00:00:00>" :
+									 "%sPort 10: DOWN enabled stp: none vlan: 1 jumbo: off mac: 00:00:00:00:00:00>"),
 							  buffer, j);
 #else
                                 strlcpy(result, buffer, sizeof result);
 #endif
-                                free(buffer);
-
+					free(buffer);
+				}
+				unlink(output_path);
+			} else {
+				strcpy(result, "[]");
 			}
-			unlink("/tmp/output.txt");
 #else	// HND lacks robocfg support
 			strcpy(result, "[]");
 #endif
 		} else if(strlen(type) > 8 && strncmp(type,"hwaccel", 7) == 0 ) {
-			if (!strcmp(&type[8], "runner"))	// Also query Archer on 675x
+			char output_path[64], command[256];
+			char *buffer = NULL;
+			command[0] = '\0';
+			if (httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+				if (!strcmp(&type[8], "runner"))	// Also query Archer on 675x
 #if defined(RTAC86U) || defined(GTAC2900)
-				system("cat /proc/modules | grep -m 1 -c pktrunner | sed -e \"s/0/Disabled/\" -e \"s/1/Enabled/\" >/tmp/output.txt");
+					snprintf(command, sizeof(command), "cat /proc/modules | grep -m 1 -c pktrunner | sed -e \"s/0/Disabled/\" -e \"s/1/Enabled/\" > %s", output_path);
 #else
-				system("/bin/fc status | grep \"HW Acceleration\" >/tmp/output.txt");
+					snprintf(command, sizeof(command), "/bin/fc status | grep \"HW Acceleration\" > %s", output_path);
 #endif
-			else if (!strcmp(&type[8], "fc"))
+				else if (!strcmp(&type[8], "fc"))
 #if defined(RTCONFIG_HND_ROUTER_AX_6756)
-				system("/bin/fc status | grep \"Flow Ucast Learning\" >/tmp/output.txt");
+					snprintf(command, sizeof(command), "/bin/fc status | grep \"Flow Ucast Learning\" > %s", output_path);
 #else
-				system("/bin/fc status | grep \"Flow Learning\" >/tmp/output.txt");
+					snprintf(command, sizeof(command), "/bin/fc status | grep \"Flow Learning\" > %s", output_path);
 #endif
-			char *buffer = read_whole_file("/tmp/output.txt");
-			if (buffer) {
-				if (strstr(buffer, "Enabled"))
-					strcpy(result,"Enabled");
-				else if (strstr(buffer, "Disabled"))
-					strcpy(result, "Disabled");
-				else
+				if (*command)
+					system(command);
+				buffer = read_whole_file(output_path);
+				if (buffer) {
+					if (strstr(buffer, "Enabled"))
+						strcpy(result,"Enabled");
+					else if (strstr(buffer, "Disabled"))
+						strcpy(result, "Disabled");
+					else
+						strcpy(result, "&lt;unknown&gt;");
+					free(buffer);
+				} else {
 					strcpy(result, "&lt;unknown&gt;");
-				free(buffer);
+				}
+				unlink(output_path);
 			} else {
 				strcpy(result, "&lt;unknown&gt;");
 			}
-			unlink("/tmp/output.txt");
 
 		} else {
 			strcpy(result,"Not implemented");
@@ -583,7 +667,10 @@ int ej_show_sysinfo(int eid, webs_t wp, int argc, char_t ** argv)
 
 	}
 
-	retval += websWrite(wp, result);
+	if (json_result)
+		retval += websWriteJsonString(wp, result);
+	else
+		retval += websWrite(wp, "%s", result);
 	return retval;
 }
 

@@ -165,7 +165,7 @@ static int dx_make_map(struct ext3_dir_entry_2 *de, unsigned blocksize,
 			struct dx_hash_info *hinfo, struct dx_map_entry map[]);
 static void dx_sort_map(struct dx_map_entry *map, unsigned count);
 static struct ext3_dir_entry_2 *dx_move_dirents (char *from, char *to,
-		struct dx_map_entry *offsets, int count);
+				struct dx_map_entry *offsets, int count, unsigned blocksize);
 static struct ext3_dir_entry_2 *dx_pack_dirents(char *base, unsigned blocksize);
 static void dx_insert_block (struct dx_frame *frame, u32 hash, u32 block);
 static int ext3_htree_next_block(struct inode *dir, __u32 hash,
@@ -621,7 +621,7 @@ int ext3_htree_fill_tree(struct file *dir_file, __u32 start_hash,
 			 __u32 start_minor_hash, __u32 *next_hash)
 {
 	struct dx_hash_info hinfo;
-	struct ext3_dir_entry_2 *de;
+	struct ext3_dir_entry_2 *de, *de1;
 	struct dx_frame frames[2], *frame;
 	struct inode *dir;
 	int block, err;
@@ -652,14 +652,27 @@ int ext3_htree_fill_tree(struct file *dir_file, __u32 start_hash,
 	/* Add '.' and '..' from the htree header */
 	if (!start_hash && !start_minor_hash) {
 		de = (struct ext3_dir_entry_2 *) frames[0].bh->b_data;
+		if (!ext3_check_dir_entry(__func__, dir, de, frames[0].bh, 0)) {
+			err = -EIO;
+			goto errout;
+		}
 		if ((err = ext3_htree_store_dirent(dir_file, 0, 0, de)) != 0)
 			goto errout;
 		count++;
 	}
 	if (start_hash < 2 || (start_hash ==2 && start_minor_hash==0)) {
 		de = (struct ext3_dir_entry_2 *) frames[0].bh->b_data;
-		de = ext3_next_entry(de);
-		if ((err = ext3_htree_store_dirent(dir_file, 2, 0, de)) != 0)
+		if (!ext3_check_dir_entry(__func__, dir, de, frames[0].bh, 0)) {
+			err = -EIO;
+			goto errout;
+		}
+		de1 = ext3_next_entry(de);
+		if (!ext3_check_dir_entry(__func__, dir, de1, frames[0].bh,
+					  (char *)de1 - frames[0].bh->b_data)) {
+			err = -EIO;
+			goto errout;
+		}
+		if ((err = ext3_htree_store_dirent(dir_file, 2, 0, de1)) != 0)
 			goto errout;
 		count++;
 	}
@@ -703,6 +716,29 @@ errout:
 /*
  * Directory block splitting, compacting
  */
+
+static int dx_check_dirents(struct inode *dir, struct buffer_head *bh,
+			    unsigned offset)
+{
+	unsigned blocksize = dir->i_sb->s_blocksize;
+	char *base = bh->b_data;
+	struct ext3_dir_entry_2 *de;
+
+	if (offset >= blocksize || (offset & 3)) {
+		ext3_error(dir->i_sb, __func__,
+			   "invalid directory entry offset in inode %lu",
+			   dir->i_ino);
+		return -EIO;
+	}
+	de = (struct ext3_dir_entry_2 *)(base + offset);
+	while (offset < blocksize) {
+		if (!ext3_check_dir_entry(__func__, dir, de, bh, offset))
+			return -EIO;
+		offset += ext3_rec_len_from_disk(de->rec_len);
+		de = (struct ext3_dir_entry_2 *)(base + offset);
+	}
+	return offset == blocksize ? 0 : -EIO;
+}
 
 /*
  * Create map of hash values, offsets, and sizes, stored at end of block.
@@ -1026,6 +1062,21 @@ errout:
 	return NULL;
 }
 
+static int ext3_valid_dirent(struct super_block *sb, unsigned long ino)
+{
+	struct ext3_sb_info *sbi = EXT3_SB(sb);
+
+	if (ino == EXT3_ROOT_INO)
+		return 1;
+	if (ino < EXT3_FIRST_INO(sb) ||
+	    ino > le32_to_cpu(sbi->s_es->s_inodes_count))
+		return 0;
+	if (sbi->s_journal && sbi->s_journal->j_inode &&
+	    ino == sbi->s_journal->j_inode->i_ino)
+		return 0;
+	return 1;
+}
+
 static struct dentry *ext3_lookup(struct inode * dir, struct dentry *dentry, struct nameidata *nd)
 {
 	struct inode * inode;
@@ -1040,7 +1091,7 @@ static struct dentry *ext3_lookup(struct inode * dir, struct dentry *dentry, str
 	if (bh) {
 		unsigned long ino = le32_to_cpu(de->inode);
 		brelse (bh);
-		if (!ext3_valid_inum(dir->i_sb, ino)) {
+		if (!ext3_valid_dirent(dir->i_sb, ino)) {
 			ext3_error(dir->i_sb, "ext3_lookup",
 				   "bad inode number: %lu", ino);
 			return ERR_PTR(-EIO);
@@ -1074,7 +1125,7 @@ struct dentry *ext3_get_parent(struct dentry *child)
 	ino = le32_to_cpu(de->inode);
 	brelse(bh);
 
-	if (!ext3_valid_inum(child->d_inode->i_sb, ino)) {
+	if (!ext3_valid_dirent(child->d_inode->i_sb, ino)) {
 		ext3_error(child->d_inode->i_sb, "ext3_get_parent",
 			   "bad inode number: %lu", ino);
 		return ERR_PTR(-EIO);
@@ -1106,19 +1157,35 @@ static inline void ext3_set_de_type(struct super_block *sb,
  * Returns pointer to last entry moved.
  */
 static struct ext3_dir_entry_2 *
-dx_move_dirents(char *from, char *to, struct dx_map_entry *map, int count)
+dx_move_dirents(char *from, char *to, struct dx_map_entry *map, int count,
+		unsigned blocksize)
 {
-	unsigned rec_len = 0;
+	unsigned rec_len = 0, size = 0, moved = 0;
+	int i;
+
+	if (count <= 0)
+		return NULL;
+	for (i = 0; i < count; i++) {
+		struct ext3_dir_entry_2 *de = (struct ext3_dir_entry_2 *)
+						(from + map[i].offs);
+		rec_len = EXT3_DIR_REC_LEN(de->name_len);
+		if (rec_len > blocksize - size)
+			return NULL;
+		size += rec_len;
+	}
 
 	while (count--) {
 		struct ext3_dir_entry_2 *de = (struct ext3_dir_entry_2 *) (from + map->offs);
 		rec_len = EXT3_DIR_REC_LEN(de->name_len);
+		if (rec_len > blocksize - moved)
+			return NULL;
 		memcpy (to, de, rec_len);
 		((struct ext3_dir_entry_2 *) to)->rec_len =
 				ext3_rec_len_to_disk(rec_len);
 		de->inode = 0;
 		map++;
 		to += rec_len;
+		moved += rec_len;
 	}
 	return (struct ext3_dir_entry_2 *) (to - rec_len);
 }
@@ -1169,6 +1236,14 @@ static struct ext3_dir_entry_2 *do_split(handle_t *handle, struct inode *dir,
 	struct ext3_dir_entry_2 *de = NULL, *de2;
 	int	err = 0, i;
 
+	err = dx_check_dirents(dir, *bh, 0);
+	if (err) {
+		brelse(*bh);
+		*bh = NULL;
+		*error = err;
+		return NULL;
+	}
+
 	bh2 = ext3_append (handle, dir, &newblock, &err);
 	if (!(bh2)) {
 		brelse(*bh);
@@ -1193,7 +1268,12 @@ static struct ext3_dir_entry_2 *do_split(handle_t *handle, struct inode *dir,
 	count = dx_make_map ((struct ext3_dir_entry_2 *) data1,
 			     blocksize, hinfo, map);
 	map -= count;
-	dx_sort_map (map, count);
+	if (!count) {
+		err = -EIO;
+		goto journal_error;
+	}
+	if (count > 1)
+		dx_sort_map (map, count);
 	/* Split the existing block in the middle, size-wise */
 	size = 0;
 	move = 0;
@@ -1206,13 +1286,21 @@ static struct ext3_dir_entry_2 *do_split(handle_t *handle, struct inode *dir,
 	}
 	/* map index at which we will split */
 	split = count - move;
+	if (split == count) {
+		split--;
+	}
 	hash2 = map[split].hash;
-	continued = hash2 == map[split - 1].hash;
+	continued = split && hash2 == map[split - 1].hash;
 	dxtrace(printk("Split block %i at %x, %i/%i\n",
 		dx_get_block(frame->at), hash2, split, count-split));
 
 	/* Fancy dance to stay within two buffers */
-	de2 = dx_move_dirents(data1, data2, map + split, count - split);
+	de2 = dx_move_dirents(data1, data2, map + split, count - split,
+			      blocksize);
+	if (!de2) {
+		err = -EIO;
+		goto journal_error;
+	}
 	de = dx_pack_dirents(data1,blocksize);
 	de->rec_len = ext3_rec_len_to_disk(data1 + blocksize - (char *) de);
 	de2->rec_len = ext3_rec_len_to_disk(data2 + blocksize - (char *) de2);
@@ -1356,16 +1444,16 @@ static int make_indexed_dir(handle_t *handle, struct dentry *dentry,
 
 	blocksize =  dir->i_sb->s_blocksize;
 	dxtrace(printk(KERN_DEBUG "Creating index: inode %lu\n", dir->i_ino));
-	retval = ext3_journal_get_write_access(handle, bh);
-	if (retval) {
-		ext3_std_error(dir->i_sb, retval);
-		brelse(bh);
-		return retval;
-	}
 	root = (struct dx_root *) bh->b_data;
 
 	/* The 0th block becomes the root, move the dirents out */
 	fde = &root->dotdot;
+	if (!ext3_check_dir_entry(__func__, dir,
+				  (struct ext3_dir_entry_2 *)fde, bh,
+				  (char *)fde - bh->b_data)) {
+		brelse(bh);
+		return -EIO;
+	}
 	de = (struct ext3_dir_entry_2 *)((char *)fde +
 			ext3_rec_len_from_disk(fde->rec_len));
 	if ((char *) de >= (((char *) root) + blocksize)) {
@@ -1376,6 +1464,17 @@ static int make_indexed_dir(handle_t *handle, struct dentry *dentry,
 		return -EIO;
 	}
 	len = ((char *) root) + blocksize - (char *) de;
+	retval = dx_check_dirents(dir, bh, (char *)de - bh->b_data);
+	if (retval) {
+		brelse(bh);
+		return retval;
+	}
+	retval = ext3_journal_get_write_access(handle, bh);
+	if (retval) {
+		ext3_std_error(dir->i_sb, retval);
+		brelse(bh);
+		return retval;
+	}
 
 	bh2 = ext3_append (handle, dir, &block, &retval);
 	if (!(bh2)) {
@@ -1850,11 +1949,20 @@ static int empty_dir (struct inode * inode)
 		return 1;
 	}
 	de = (struct ext3_dir_entry_2 *) bh->b_data;
+	if (!ext3_check_dir_entry(__func__, inode, de, bh, 0)) {
+		brelse(bh);
+		return -EIO;
+	}
 	de1 = ext3_next_entry(de);
+	if (!ext3_check_dir_entry(__func__, inode, de1, bh,
+				  (char *)de1 - bh->b_data)) {
+		brelse(bh);
+		return -EIO;
+	}
 	if (le32_to_cpu(de->inode) != inode->i_ino ||
 			!le32_to_cpu(de1->inode) ||
-			strcmp (".", de->name) ||
-			strcmp ("..", de1->name)) {
+			de->name_len != 1 || memcmp(".", de->name, 1) ||
+			de1->name_len != 2 || memcmp("..", de1->name, 2)) {
 		ext3_warning (inode->i_sb, "empty_dir",
 			      "bad directory (dir #%lu) - no `.' or `..'",
 			      inode->i_ino);
@@ -2064,9 +2172,12 @@ static int ext3_rmdir (struct inode * dir, struct dentry *dentry)
 	if (le32_to_cpu(de->inode) != inode->i_ino)
 		goto end_rmdir;
 
-	retval = -ENOTEMPTY;
-	if (!empty_dir (inode))
+	retval = empty_dir(inode);
+	if (retval <= 0) {
+		if (!retval)
+			retval = -ENOTEMPTY;
 		goto end_rmdir;
+	}
 
 	retval = ext3_delete_entry(handle, dir, de, bh);
 	if (retval)
@@ -2254,9 +2365,6 @@ retry:
 	return err;
 }
 
-#define PARENT_INO(buffer) \
-	(ext3_next_entry((struct ext3_dir_entry_2 *)(buffer))->inode)
-
 /*
  * Anybody can rename anything with this: the permission checks are left to the
  * higher-level routines.
@@ -2267,7 +2375,7 @@ static int ext3_rename (struct inode * old_dir, struct dentry *old_dentry,
 	handle_t *handle;
 	struct inode * old_inode, * new_inode;
 	struct buffer_head * old_bh, * new_bh, * dir_bh;
-	struct ext3_dir_entry_2 * old_de, * new_de;
+	struct ext3_dir_entry_2 * old_de, * new_de, *dot_de, *dotdot_de;
 	int retval, flush_file = 0;
 
 	dquot_initialize(old_dir);
@@ -2310,15 +2418,25 @@ static int ext3_rename (struct inode * old_dir, struct dentry *old_dentry,
 	}
 	if (S_ISDIR(old_inode->i_mode)) {
 		if (new_inode) {
-			retval = -ENOTEMPTY;
-			if (!empty_dir (new_inode))
+			retval = empty_dir(new_inode);
+			if (retval <= 0) {
+				if (!retval)
+					retval = -ENOTEMPTY;
 				goto end_rename;
+			}
 		}
 		retval = -EIO;
 		dir_bh = ext3_bread (handle, old_inode, 0, 0, &retval);
 		if (!dir_bh)
 			goto end_rename;
-		if (le32_to_cpu(PARENT_INO(dir_bh->b_data)) != old_dir->i_ino)
+		dot_de = (struct ext3_dir_entry_2 *)dir_bh->b_data;
+		if (!ext3_check_dir_entry(__func__, old_inode, dot_de, dir_bh, 0))
+			goto end_rename;
+		dotdot_de = ext3_next_entry(dot_de);
+		if (!ext3_check_dir_entry(__func__, old_inode, dotdot_de, dir_bh,
+					  (char *)dotdot_de - dir_bh->b_data))
+			goto end_rename;
+		if (le32_to_cpu(dotdot_de->inode) != old_dir->i_ino)
 			goto end_rename;
 		retval = -EMLINK;
 		if (!new_inode && new_dir!=old_dir &&
@@ -2390,7 +2508,7 @@ static int ext3_rename (struct inode * old_dir, struct dentry *old_dentry,
 	if (dir_bh) {
 		BUFFER_TRACE(dir_bh, "get_write_access");
 		ext3_journal_get_write_access(handle, dir_bh);
-		PARENT_INO(dir_bh->b_data) = cpu_to_le32(new_dir->i_ino);
+		dotdot_de->inode = cpu_to_le32(new_dir->i_ino);
 		BUFFER_TRACE(dir_bh, "call ext3_journal_dirty_metadata");
 		ext3_journal_dirty_metadata(handle, dir_bh);
 		drop_nlink(old_dir);

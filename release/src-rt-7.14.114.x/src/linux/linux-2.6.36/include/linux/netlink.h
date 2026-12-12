@@ -152,6 +152,8 @@ struct nlattr {
 
 struct net;
 
+#define NETLINK_SKB_DST	0x1
+
 static inline struct nlmsghdr *nlmsg_hdr(const struct sk_buff *skb)
 {
 	return (struct nlmsghdr *)skb->data;
@@ -165,6 +167,9 @@ struct netlink_skb_parms {
 	__u32			loginuid;	/* Login (audit) uid */
 	__u32			sessionid;	/* Session id (audit) */
 	__u32			sid;		/* SELinux security id */
+#ifndef __GENKSYMS__ /* security backport: appended at the end and hidden from modversions, so binary-only modules see an unchanged layout */
+	__u32			flags;
+#endif
 };
 
 #define NETLINK_CB(skb)		(*(struct netlink_skb_parms*)&((skb)->cb))

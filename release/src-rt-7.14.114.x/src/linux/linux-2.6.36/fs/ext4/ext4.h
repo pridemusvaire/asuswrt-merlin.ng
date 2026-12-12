@@ -1192,8 +1192,6 @@ static inline struct timespec ext4_current_time(struct inode *inode)
 static inline int ext4_valid_inum(struct super_block *sb, unsigned long ino)
 {
 	return ino == EXT4_ROOT_INO ||
-		ino == EXT4_JOURNAL_INO ||
-		ino == EXT4_RESIZE_INO ||
 		(ino >= EXT4_FIRST_INO(sb) &&
 		 ino <= le32_to_cpu(EXT4_SB(sb)->s_es->s_inodes_count));
 }
@@ -1638,7 +1636,8 @@ struct buffer_head *ext4_bread(handle_t *, struct inode *,
 int ext4_get_block(struct inode *inode, sector_t iblock,
 				struct buffer_head *bh_result, int create);
 
-extern struct inode *ext4_iget(struct super_block *, unsigned long);
+#define EXT4_IGET_SPECIAL	0x0001
+extern struct inode *ext4_iget(struct super_block *, unsigned long, int);
 extern int  ext4_write_inode(struct inode *, struct writeback_control *);
 extern int  ext4_setattr(struct dentry *, struct iattr *);
 extern int  ext4_getattr(struct vfsmount *mnt, struct dentry *dentry,
@@ -1763,6 +1762,24 @@ static inline ext4_fsblk_t ext4_blocks_count(struct ext4_super_block *es)
 {
 	return ((ext4_fsblk_t)le32_to_cpu(es->s_blocks_count_hi) << 32) |
 		le32_to_cpu(es->s_blocks_count_lo);
+}
+
+static inline int ext4_valid_bitmap_block(struct super_block *sb,
+					 ext4_fsblk_t block,
+					 ext4_group_t block_group)
+{
+	ext4_fsblk_t first_data_block =
+		le32_to_cpu(EXT4_SB(sb)->s_es->s_first_data_block);
+	ext4_fsblk_t group_first_block =
+		ext4_group_first_block_no(sb, block_group);
+
+	if (block < first_data_block || block >= ext4_blocks_count(EXT4_SB(sb)->s_es))
+		return 0;
+	if (!EXT4_HAS_INCOMPAT_FEATURE(sb, EXT4_FEATURE_INCOMPAT_FLEX_BG) &&
+	    (block < group_first_block ||
+	     block - group_first_block >= EXT4_BLOCKS_PER_GROUP(sb)))
+		return 0;
+	return 1;
 }
 
 static inline ext4_fsblk_t ext4_r_blocks_count(struct ext4_super_block *es)

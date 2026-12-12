@@ -29,6 +29,8 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <net/if_arp.h>
 #include <time.h>
 #include <bcmnvram.h>
@@ -44,6 +46,7 @@
 #include <dirent.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <shared.h>
 #if !defined(__GLIBC__) && !defined(__UCLIBC__) /* musl */
 #include <sys/syscall.h>
@@ -59,8 +62,105 @@
 
 #include <mtd.h>
 #include <limits.h>
+#include <mntent.h>
 
 void update_lan_status(int);
+
+#ifdef RTCONFIG_LETSENCRYPT
+static int le_status_fd_secure(int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || fchmod(fd, 0600) < 0 || fstat(fd, &st) < 0 ||
+	    !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1)
+		return 0;
+	return 1;
+}
+
+static int le_status_file_prepare(const char *path)
+{
+	int attempt, fd;
+
+	for (attempt = 0; attempt < 2; ++attempt) {
+		fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+		if (fd >= 0) {
+			if (le_status_fd_secure(fd)) {
+				close(fd);
+				return 1;
+			}
+			close(fd);
+		}
+
+		if (unlink(path) < 0 && errno != ENOENT)
+			return 0;
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+		if (fd >= 0) {
+			int safe = le_status_fd_secure(fd);
+			close(fd);
+			return safe;
+		}
+		if (errno != EEXIST)
+			return 0;
+	}
+	return 0;
+}
+
+int le_workdir_prepare(void)
+{
+	struct stat st;
+	int fd, result = 0;
+
+	if (lstat("/", &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    (st.st_mode & 0022))
+		return 0;
+	if (lstat("/tmp", &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX)))
+		return 0;
+	if (mkdir("/tmp/.le", 0700) < 0 && errno != EEXIST)
+		return 0;
+	fd = open("/tmp/.le", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 &&
+	    !(st.st_mode & 0077) && fchmod(fd, 0700) == 0 && fstat(fd, &st) == 0 &&
+	    !(st.st_mode & 0077))
+		result = 1;
+	close(fd);
+	return result && le_status_file_prepare("/tmp/acme_err");
+}
+
+int le_fw_script_is_safe(void)
+{
+	struct stat st;
+
+	if (!nvram_match("le_enable", "1") || !le_workdir_prepare() ||
+	    lstat("/tmp/.le/le-fw.sh", &st) < 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || (st.st_mode & 0022) ||
+	    !(st.st_mode & 0111))
+		return 0;
+	return 1;
+}
+
+int start_letsencrypt_safe(void)
+{
+	if (!le_workdir_prepare())
+		return -1;
+	return start_letsencrypt();
+}
+
+int le_acme_main_safe(int argc, char **argv)
+{
+	int result;
+
+	if (!le_workdir_prepare())
+		return -1;
+	result = le_acme_main(argc, argv);
+	if (!le_workdir_prepare())
+		_dprintf("Unable to restore /tmp/.le after ACME run\n");
+	return result;
+}
+#endif
 
 /* remove space in the end of string */
 char *trim_r(char *str)
@@ -733,6 +833,11 @@ void setup_conntrack(void)
 #ifdef LINUX26
 	snprintf(p, sizeof(p), "%s", nvram_safe_get("ct_hashsize"));
 	i = atoi(p);
+	if (i < 75000) {
+		i = 75000;
+		snprintf(p, sizeof(p), "%d", i);
+		nvram_set("ct_hashsize", p);
+	}
 	if (i >= 127) {
 		f_write_string("/sys/module/nf_conntrack/parameters/hashsize", p, 0, 0);
 	}
@@ -841,7 +946,7 @@ void setup_conntrack(void)
 void setup_pt_conntrack(void)
 {
 	if (nvram_match("fw_pt_rtsp", "1")) {
-		ct_modprobe("rtsp", "ports=554,8554");
+		ct_modprobe("rtsp", "ports=554");
 	}
 	else {
 		ct_modprobe_r("rtsp");
@@ -1013,6 +1118,110 @@ void simple_unlock(const char *name)
 
 	snprintf(fn, sizeof(fn), "/var/lock/%s.lock", name);
 	f_write(fn, NULL, 0, 0, 0600);
+}
+
+static int rc_private_flag_open_dir(void)
+{
+	struct stat st;
+	int fd;
+
+	if (geteuid() != 0)
+		return -1;
+	fd = open("/tmp/ppp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    (st.st_mode & 0022)) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int rc_private_flag_is_set(const char *name)
+{
+	struct stat st;
+	char value[2];
+	int dirfd, fd, result = 0;
+	ssize_t count;
+
+	dirfd = rc_private_flag_open_dir();
+	if (dirfd < 0)
+		return 0;
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		close(dirfd);
+		return result;
+	}
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+	    st.st_nlink == 1 && !(st.st_mode & 0077)) {
+		do {
+			count = read(fd, value, sizeof(value));
+		} while (count < 0 && errno == EINTR);
+		result = count == 1 && value[0] == '1';
+	}
+	close(fd);
+	close(dirfd);
+	return result;
+}
+
+static int rc_private_flag_set(const char *name)
+{
+	struct stat st;
+	char value = '1';
+	int dirfd, fd, result = -1;
+	ssize_t written;
+
+	dirfd = rc_private_flag_open_dir();
+	if (dirfd < 0)
+		return -1;
+	fd = openat(dirfd, name,
+		    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd < 0) {
+		if (errno == EEXIST && rc_private_flag_is_set(name))
+			result = 0;
+		close(dirfd);
+		return result;
+	}
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || fchmod(fd, 0600) < 0 || fstat(fd, &st) < 0 ||
+	    (st.st_mode & 0077))
+		goto done;
+	do {
+		written = write(fd, &value, sizeof(value));
+	} while (written < 0 && errno == EINTR);
+	if (written == (ssize_t)sizeof(value) && close(fd) == 0) {
+		fd = -1;
+		result = 0;
+	}
+done:
+	if (fd >= 0) {
+		close(fd);
+		if (result < 0)
+			unlinkat(dirfd, name, 0);
+	}
+	close(dirfd);
+	return result;
+}
+
+int rc_reboot_flag_set(void)
+{
+	return rc_private_flag_set("reboot");
+}
+
+int rc_reboot_flag_is_set(void)
+{
+	return rc_private_flag_is_set("reboot");
+}
+
+int rc_upgrade_flag_set(void)
+{
+	return rc_private_flag_set("upgrade");
+}
+
+int rc_upgrade_flag_is_set(void)
+{
+	return rc_private_flag_is_set("upgrade");
 }
 
 void simple_lock(const char *name)
@@ -1840,40 +2049,23 @@ void collect_debuglog(int type)
 int check_mountpoint(char *mountpoint)
 {
 	FILE *procpt;
-	char line[256], devname[48], mpname[48], system_type[10], mount_mode[128];
-	int dummy1, dummy2;
+	struct mntent *mnt;
+	int found = 0;
 
-	if ((procpt = fopen("/proc/mounts", "r")) != NULL)
-	while (fgets(line, sizeof(line), procpt)) {
-		memset(mpname, 0x0, sizeof(mpname));
-		if (sscanf(line, "%s %s %s %s %d %d", devname, mpname, system_type, mount_mode, &dummy1, &dummy2) != 6)
-			continue;
-
-		if (!strcmp(mpname, mountpoint))
-			return 1;
+	if ((procpt = setmntent("/proc/mounts", "r")) != NULL) {
+		while ((mnt = getmntent(procpt)) != NULL) {
+			if (!strcmp(mnt->mnt_dir, mountpoint)) {
+				found = 1;
+				break;
+			}
+		}
+		endmntent(procpt);
 	}
 
-	if (procpt)
-		fclose(procpt);
-
-	return 0;
+	return found;
 }
 
-extern char **environ;
 void envsave(const char* path)
 {
-	FILE* fp;
-	int i = 0;
-
-	if (!*path)
-		return;
-
-	fp = fopen(path, "w");
-	if (fp) {
-		while(environ[i] != NULL) {
-			fprintf(fp, "%s\n", environ[i]);
-			i++;
-		}
-		fclose(fp);
-	}
+	(void)path;
 }

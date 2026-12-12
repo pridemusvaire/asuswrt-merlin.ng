@@ -65,6 +65,38 @@ char *usb_dev_file = "/proc/bus/usb/devices";
 
 char *find_sddev_by_mountpoint(char *mountpoint);
 
+static void activate_fstab_swap(const char *dev_name, const char *uuid, const char *label, int activate_devices)
+{
+	FILE *fp;
+	struct mntent *entry;
+	struct stat st;
+
+	fp = setmntent("/etc/fstab", "r");
+	if (!fp)
+		return;
+	while ((entry = getmntent(fp)) != NULL) {
+		if (strcmp(entry->mnt_type, "swap") || hasmntopt(entry, "noauto"))
+			continue;
+		if (activate_devices && ((!strncmp(entry->mnt_fsname, "UUID=", 5) &&
+		     !strcmp(entry->mnt_fsname + 5, uuid)) ||
+		    (!strncmp(entry->mnt_fsname, "LABEL=", 6) &&
+		     !strcmp(entry->mnt_fsname + 6, label)))) {
+			eval("swapon", dev_name);
+			continue;
+		}
+		if (stat(entry->mnt_fsname, &st))
+			continue;
+		if (activate_devices && S_ISBLK(st.st_mode))
+			eval("swapon", entry->mnt_fsname);
+#ifdef RTCONFIG_USB_SWAP
+		else if (S_ISREG(st.st_mode) &&
+			 eval("/usr/sbin/usb_swap.sh", "--activate", entry->mnt_fsname))
+			logmessage("USB swap", "Refused unsafe or unavailable fstab swap file");
+#endif
+	}
+	endmntent(fp);
+}
+
 /* Adjust bdflush parameters.
  * Do this here, because Tomato doesn't have the sysctl command.
  * With these values, a disk block should be written to disk within 2 seconds.
@@ -1159,7 +1191,10 @@ void stop_usb(int f_force)
 	// only stop storage services if disabled
 	if (disabled || !nvram_get_int("usb_storage") || f_force) {
 		// Unmount all partitions
-		remove_storage_main(0);
+		if (remove_storage_main(0)) {
+			logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+			return;
+		}
 
 		// Stop storage services
 		remove_usb_storage_module();
@@ -1274,6 +1309,49 @@ void start_usblpsrv(void)
 #define MOUNT_VAL_RW 	2
 #define MOUNT_VAL_EXIST	3
 
+static int usb_mountpoint_path_is_valid(const char *path)
+{
+	const char *name;
+	size_t root_len = strlen(POOL_MOUNT_ROOT);
+
+	if (!path || strncmp(path, POOL_MOUNT_ROOT, root_len) != 0 ||
+	    path[root_len] != '/')
+		return 0;
+
+	name = path + root_len + 1;
+	return *name && !strchr(name, '/') && strcmp(name, ".") != 0 &&
+		strcmp(name, "..") != 0;
+}
+
+static int usb_mountpoint_is_safe(const char *path)
+{
+	struct stat st;
+
+	return usb_mountpoint_path_is_valid(path) && lstat(path, &st) == 0 &&
+		S_ISDIR(st.st_mode) &&
+		st.st_uid == 0 && !(st.st_mode & 0022);
+}
+
+static int usb_mountpoint_prepare(const char *path, int *dir_made)
+{
+	struct stat st;
+
+	if (!usb_mountpoint_path_is_valid(path))
+		goto fail;
+	*dir_made = mkdir_if_none(path);
+	if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0)
+		goto fail;
+	if ((st.st_mode & 0022) && chmod(path, 0755) != 0)
+		goto fail;
+	if (!usb_mountpoint_is_safe(path))
+		goto fail;
+	return 0;
+
+fail:
+	syslog(LOG_ERR, "USB refusing unsafe mountpoint %s", path);
+	return -1;
+}
+
 int mount_r(char *mnt_dev, char *mnt_dir, char *_type)
 {
 	struct mntent *mnt;
@@ -1307,9 +1385,9 @@ int mount_r(char *mnt_dev, char *mnt_dir, char *_type)
 
 	if(strlen(type) > 0){
 #ifndef RTCONFIG_BCMARM
-		unsigned long flags = MS_NOATIME | MS_NODEV;
+		unsigned long flags = MS_NOATIME | MS_NODEV | MS_NOSUID;
 #else
-		unsigned long flags = MS_NODEV;
+		unsigned long flags = MS_NODEV | MS_NOSUID;
 #endif
 
 		if (strcmp(type, "swap") == 0 || strcmp(type, "mbr") == 0) {
@@ -1471,11 +1549,27 @@ int mount_r(char *mnt_dev, char *mnt_dir, char *_type)
 		}
 #endif
 
+		if (flags && strlcat(options,
+				!strncmp(type, "ext", 3)
+					? (options[0] ? ",errors=remount-ro" : "errors=remount-ro")
+					: (options[0] ? ",nosuid,nodev" : "nosuid,nodev"),
+				sizeof(options)) >= sizeof(options)) {
+			syslog(LOG_ERR, "USB %s mount options are too long; refusing mount", mnt_dev);
+			flags = 0;
+		}
+
 		if (flags) {
-			if ((dir_made = mkdir_if_none(mnt_dir))) {
+			if (usb_mountpoint_prepare(mnt_dir, &dir_made) != 0)
+				return MOUNT_VAL_FAIL;
+
+			if (dir_made) {
 				/* Create the flag file for remove the directory on dismount. */
 				snprintf(flagfn, sizeof(flagfn), "%s/.autocreated-dir", mnt_dir);
 				f_write(flagfn, NULL, 0, 0, 0);
+			}
+			if (!usb_mountpoint_is_safe(mnt_dir)) {
+				syslog(LOG_ERR, "USB refusing changed mountpoint %s", mnt_dir);
+				return MOUNT_VAL_FAIL;
 			}
 
 			if(!strncmp(type, "ext", 3)){
@@ -1603,7 +1697,7 @@ int mount_r(char *mnt_dev, char *mnt_dir, char *_type)
 #ifdef RTCONFIG_APFS
 #if defined(RTCONFIG_TUXERA_APFS)
 				if(ret != 0 && nvram_get_int("usb_fs_apfs")){
-					ret = eval("tapfs-u", mnt_dev, mnt_dir);
+					ret = eval("tapfs-u", "-o", "nosuid,nodev", mnt_dev, mnt_dir);
 					if(ret != 0){
 						syslog(LOG_INFO, "USB %s(%s) failed to mount as APFS!" , mnt_dev, type);
 						TRACE_PT("USB %s(%s) failed to mount as APFS!\n", mnt_dev, type);
@@ -1632,9 +1726,9 @@ int mount_r(char *mnt_dev, char *mnt_dir, char *_type)
 			if (ret != 0){ /* give it another try - guess fs */
 				TRACE_PT("give it another try - guess fs.\n");
 #ifndef RTCONFIG_BCMARM
-				ret = eval("mount", "-o", "noatime,nodev", mnt_dev, mnt_dir);
+				ret = eval("mount", "-o", "noatime,nodev,nosuid", mnt_dev, mnt_dir);
 #else
-				ret = eval("mount", "-o", "nodev", mnt_dev, mnt_dir);
+				ret = eval("mount", "-o", "nodev,nosuid", mnt_dev, mnt_dir);
 #endif
 			}
 
@@ -1766,9 +1860,17 @@ int umount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name
 
 	/* Find all the active swaps that are on this device and stop them. */
 	findmntents(dev_name, 1, uswap_mountpoint, flags);
+	if (findmntents(dev_name, 1, NULL, 0) != NULL) {
+		_dprintf("%s: refusing to unmount %s; swapoff failed\n", __func__, dev_name);
+		return 1;
+	}
 
 	/* Find all the mountpoints that are for this device and unmount them. */
 	findmntents(dev_name, 0, umount_mountpoint, flags);
+	if (findmntents(dev_name, 0, NULL, 0) != NULL) {
+		_dprintf("%s: refusing to remove %s; filesystem remains mounted\n", __func__, dev_name);
+		return 1;
+	}
 
 #if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
 	usb_notify();
@@ -1779,8 +1881,10 @@ int umount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name
 
 int uswap_mountpoint(struct mntent *mnt, uint flags)
 {
-	swapoff(mnt->mnt_fsname);
-	return 0;
+	int ret = swapoff(mnt->mnt_fsname);
+	if (ret)
+		logmessage("USB swap", "swapoff %s failed: %s", mnt->mnt_fsname, strerror(errno));
+	return ret != 0;
 }
 
 int umount_mountpoint(struct mntent *mnt, uint flags)
@@ -1889,9 +1993,12 @@ _dprintf("%s: stop_cloudsync.\n", __func__);
 		stop_app();
 #endif
 	
-#ifdef RTCONFIG_USB_SWAP	
-		stop_usb_swap(mnt->mnt_dir);
-#endif	
+#ifdef RTCONFIG_USB_SWAP
+	if (stop_usb_swap(mnt->mnt_dir)) {
+		logmessage("USB swap", "Cannot stop swap safely on %s; refusing USB unmount", mnt->mnt_dir);
+		return -1;
+	}
+#endif
 
 	run_custom_script("unmount", 120, mnt->mnt_dir, NULL);
 
@@ -2047,11 +2154,11 @@ static inline void remove_disk_log(char *device) { }
 
 /* Mount this partition on this disc.
  * If the device is already mounted on any mountpoint, don't mount it again.
- * If this is a swap partition, try swapon -a.
+ * If this is a swap partition, activate checked fstab swap entries.
  * If this is a regular partition, try mount -a.
  *
  * Before we mount any partitions:
- *	If the type is swap and /etc/fstab exists, do "swapon -a"
+ *	If the type is swap and /etc/fstab exists, activate checked swap entries.
  *	If /etc/fstab exists, try mounting using fstab.
  *  We delay invoking mount because mount will probe all the partitions
  *	to read the labels, and we don't want it to do that early on.
@@ -2061,6 +2168,21 @@ static inline void remove_disk_log(char *device) { }
  * directory of the newly mounted partition.
  * Returns NZ for success, 0 if we did not mount anything.
  */
+static void sanitize_mount_label(char *label)
+{
+	char *label_cursor;
+	unsigned char label_char;
+
+	for (label_cursor = label; *label_cursor; label_cursor++) {
+		label_char = (unsigned char)*label_cursor;
+		if (!((label_char >= 'A' && label_char <= 'Z') ||
+		      (label_char >= 'a' && label_char <= 'z') ||
+		      (label_char >= '0' && label_char <= '9') ||
+		      label_char == '-' || label_char == '_' || label_char == '.'))
+			*label_cursor = '_';
+	}
+}
+
 int mount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name, uint flags)
 {
 	char the_label[128], mountpoint[128], uuid[40];
@@ -2081,12 +2203,11 @@ int mount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name,
 
 #if !defined(RTCONFIG_HND_ROUTER_AX_6710) && !defined(RTCONFIG_BCM_502L07P2) && !defined(BCM4912) && !defined(BCM4906_504)
 	char *end;
-	static char *swp_argv[] = { "swapon", "-a", NULL };
 	struct mntent *mnt;
 
 	if (f_exists("/etc/fstab")) {
 		if (strcmp(type, "swap") == 0) {
-			_eval(swp_argv, NULL, 0, NULL);
+			activate_fstab_swap(dev_name, uuid, the_label, 1);
 			return 0;
 		}
 		if (mount_r(dev_name, NULL, NULL) == MOUNT_VAL_EXIST)
@@ -2108,16 +2229,13 @@ int mount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name,
 #endif
 
 	if (*the_label != 0) {
-		for (ptr = the_label; *ptr; ptr++) {
-			if (!isalnum(*ptr) && !strchr("+-&.@()", *ptr))
-				*ptr = '_';
-		}
+		sanitize_mount_label(the_label);
 		snprintf(mountpoint, sizeof(mountpoint), "%s/%s", POOL_MOUNT_ROOT, the_label);
 
 		int the_same_name = 0;
 		while(check_if_file_exist(mountpoint) || check_if_dir_exist(mountpoint)){
 			++the_same_name;
-			snprintf(mountpoint, sizeof(mountpoint), "%s/%s(%d)", POOL_MOUNT_ROOT, the_label, the_same_name);
+			snprintf(mountpoint, sizeof(mountpoint), "%s/%s_%d", POOL_MOUNT_ROOT, the_label, the_same_name);
 		}
 
 		if ((ret = mount_r(dev_name, mountpoint, type)))
@@ -2131,7 +2249,12 @@ int mount_partition(char *dev_name, int host_num, char *dsc_name, char *pt_name,
 done:
 	if (ret == MOUNT_VAL_RONLY || ret == MOUNT_VAL_RW)
 	{
-		chmod(mountpoint, 0777);
+		struct stat st;
+
+		if (lstat(mountpoint, &st) == 0 && S_ISDIR(st.st_mode))
+			chmod(mountpoint, 0777);
+		else
+			syslog(LOG_ERR, "USB refusing chmod on unsafe mountpoint %s", mountpoint);
 
 		char usb_node[32], port_path[8];
 		char prefix[] = "usb_pathXXXXXXXXXXXXXXXXX_", tmp[100];
@@ -2244,6 +2367,7 @@ _dprintf("usb_path: 4. don't set %s.\n", tmp);
 #endif
 #ifdef RTCONFIG_USB_SWAP
 			start_usb_swap(mountpoint);
+			activate_fstab_swap(dev_name, uuid, the_label, 0);
 #endif
 #ifdef RTCONFIG_DSL
 		if(ret == MOUNT_VAL_RW) {
@@ -2474,13 +2598,13 @@ void hotplug_usb_storage_device(int host_no, int action_add, uint flags)
 
 
 /* This gets called at reboot or upgrade.  The system is stopping. */
-void remove_storage_main(int shutdn)
+int remove_storage_main(int shutdn)
 {
 	if (shutdn){
 		restart_nas_services(1, 0, 0);
 	}
 	/* Unmount all partitions */
-	exec_for_host(-1, 0x02, shutdn ? EFH_SHUTDN : 0, umount_partition);
+	return exec_for_host(-1, 0x02, shutdn ? EFH_SHUTDN : 0, umount_partition);
 }
 
 #ifdef RTCONFIG_REALTEK
@@ -2581,6 +2705,87 @@ static const char *path_to_name(const char *path) {
  *	SCSI_HOST=<host_no>
  * If host_no is negative, we unmount all partions of *all* hosts.
  */
+static int hotplug_block_name_valid(const char *device)
+{
+	const char *ptr;
+
+	if (!device || !*device || strchr(device, '/'))
+		return 0;
+	if (!strncmp(device, "sd", 2)) {
+		if (device[2] < 'a' || device[2] > 'z')
+			return 0;
+		ptr = device + 3;
+	} else if (!strncmp(device, "sr", 2)) {
+		if (device[2] < '0' || device[2] > '9')
+			return 0;
+		ptr = device + 2;
+	} else if (!strncmp(device, "mmcblk", 6)) {
+		ptr = device + 6;
+		if (*ptr < '0' || *ptr > '9')
+			return 0;
+		while (*ptr >= '0' && *ptr <= '9')
+			ptr++;
+		if (*ptr == '\0')
+			return 1;
+		if (*ptr++ != 'p' || *ptr < '0' || *ptr > '9')
+			return 0;
+	} else {
+		return 0;
+	}
+	while (*ptr >= '0' && *ptr <= '9')
+		ptr++;
+	return *ptr == '\0';
+}
+
+static int hotplug_sysfs_block_numbers(const char *device, int *major, int *minor)
+{
+	char path[128], value[32], parent[32], *sep, *end;
+	unsigned long parsed_major, parsed_minor;
+	size_t parent_len;
+	FILE *fp;
+
+	if (!hotplug_block_name_valid(device) || strlen(device) >= sizeof(parent))
+		return 0;
+	if (!strncmp(device, "sd", 2))
+		parent_len = 3;
+	else if (!strncmp(device, "mmcblk", 6)) {
+		const char *partition = strchr(device, 'p');
+		parent_len = partition ? partition - device : strlen(device);
+	} else
+		parent_len = strlen(device);
+
+	if (parent_len >= strlen(device))
+		snprintf(path, sizeof(path), "/sys/block/%s/dev", device);
+	else {
+		memcpy(parent, device, parent_len);
+		parent[parent_len] = '\0';
+		snprintf(path, sizeof(path), "/sys/block/%s/%s/dev", parent, device);
+	}
+	fp = fopen(path, "r");
+	if (!fp)
+		return 0;
+	if (!fgets(value, sizeof(value), fp)) {
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	sep = strchr(value, ':');
+	if (!sep)
+		return 0;
+	*sep++ = '\0';
+	errno = 0;
+	parsed_major = strtoul(value, &end, 10);
+	if (errno || end == value || *end || parsed_major > INT_MAX)
+		return 0;
+	errno = 0;
+	parsed_minor = strtoul(sep, &end, 10);
+	if (errno || end == sep || (*end && *end != '\n') || parsed_minor > INT_MAX)
+		return 0;
+	*major = (int)parsed_major;
+	*minor = (int)parsed_minor;
+	return 1;
+}
+
 void hotplug_usb(void)
 {
 	int add;
@@ -2592,7 +2797,7 @@ void hotplug_usb(void)
 	char *device = getenv("DEVICENAME");
 	char *subsystem = getenv("SUBSYSTEM");
 	int is_block = strcmp(subsystem ? : "", "block") == 0;
-	int major = safe_atoi(getenv("MAJOR") ? : "0");
+	int major = 0, minor = 0;
 #else
 	char *device = getenv("DEVICE");
 #endif
@@ -2626,6 +2831,23 @@ void hotplug_usb(void)
 	if (!interface || !action || !product)	/* Hubs bail out here. */
 #endif
 		return;
+	if (is_block) {
+		if (!hotplug_block_name_valid(device) ||
+		    (strcmp(action, "add") && strcmp(action, "remove")))
+			return;
+		if (product && !strcmp(product, "asus_mmc")) {
+			major = USB_DISK_MAJOR;
+		} else if (!strcmp(action, "add")) {
+			if (!hotplug_sysfs_block_numbers(device, &major, &minor))
+				return;
+		} else if (!strncmp(device, "sr", 2)) {
+#ifdef RTCONFIG_USB_CDROM
+			major = USB_CDROM_MAJOR;
+#endif
+		} else {
+			major = USB_DISK_MAJOR;
+		}
+	}
 
 	if (scsi_host)
 		host = safe_atoi(scsi_host);
@@ -2705,7 +2927,6 @@ void hotplug_usb(void)
 				if (major != USB_CDROM_MAJOR)
 #endif
 				{
-					int minor = safe_atoi(getenv("MINOR") ? : "0");
 					if ((minor % 16) == 0 && !is_no_partition(device)) {
 						/* This is a disc, and not a "no-partition" device,
 						 * like APPLE iPOD shuffle. We can't mount it.
@@ -3002,7 +3223,7 @@ void start_tftpd(void)
 				usb_dbg("Skip small device %s\n", partition_info->device);
 				continue;
 			}
-			mkdir_if_none(tftpdir);
+			mkdir_if_none_mode(tftpdir, 0777);
 			if (!d_exists(tftpdir)) {
 				usb_dbg("Skip device %s due to mkdir /tftpboot fail.\n", partition_info->device);
 				continue;
@@ -3730,10 +3951,10 @@ void start_dms(void)
 			find_dms_dbdir(dbdir);
 
 			if (strlen(dbdir))
-				mkdir_if_none(dbdir);
+				mkdir_if_none_mode(dbdir, 0777);
 			if (!check_if_dir_exist(dbdir)) {
 				strcpy(dbdir, nvram_default_get("dms_dbdir"));
-				mkdir_if_none(dbdir);
+				mkdir_if_none_mode(dbdir, 0777);
 			}
 
 			nvram_set("dms_dbcwd", dbdir);
@@ -4120,6 +4341,7 @@ void write_webdav_server_pem()
 {
 	unsigned long long sn;
 	char t[32];
+	char *gencert_argv[] = { "gencert.sh", t, NULL };
 #ifdef RTCONFIG_HTTPS
 	if(f_exists("/etc/server.pem"))
 		system("cp -f /etc/server.pem /tmp/lighttpd/");
@@ -4127,7 +4349,7 @@ void write_webdav_server_pem()
 	if(!f_exists("/tmp/lighttpd/server.pem")){
 		f_read("/dev/urandom", &sn, sizeof(sn));
 		sprintf(t, "%llu", sn & 0x7FFFFFFFFFFFFFFFULL);
-		eval("gencert.sh", t);
+		_eval(gencert_argv, NULL, GENCERT_TIMEOUT, NULL);
 
 		system("cp -f /etc/server.pem /tmp/lighttpd/");
 	}
@@ -4173,8 +4395,8 @@ ifdef RTCONFIG_TUNNEL
 		system("sh /opt/etc/init.d/S50aicloud scan");
 #else
 	/* WebDav directory */
-	mkdir_if_none("/tmp/lighttpd");
-	mkdir_if_none("/tmp/lighttpd/uploads");
+	mkdir_if_none_mode("/tmp/lighttpd", 0777);
+	mkdir_if_none_mode("/tmp/lighttpd/uploads", 0777);
 	chmod("/tmp/lighttpd/uploads", 0777);
 	mkdir_if_none("/tmp/lighttpd/www");
 	chmod("/tmp/lighttpd/www", 0777);
@@ -4460,7 +4682,7 @@ void start_cloudsync(int fromUI)
 				}
 
 				if(strlen(sync_dir))
-					mkdir_if_none(sync_dir);
+					mkdir_if_none_mode(sync_dir, 0777);
 
 				memset(cloud_token, 0, PATH_MAX);
 				snprintf(cloud_token, PATH_MAX, "%s/.__cloudsync_%d_%s.txt", mounted_path, type, username);
@@ -4869,7 +5091,7 @@ int remove_usb_disk(char *disk_port)
  */
 int __ejusb_main(const char *port_path, int unplug)
 {
-	int all_disk;
+	int all_disk, result = 0, disk_umount_failed;
 	disk_info_t *disk_list, *disk_info;
 	partition_info_t *partition_info;
 	char nvram_name[32], devpath[16], d_port[16], *d_dot;
@@ -4892,6 +5114,7 @@ int __ejusb_main(const char *port_path, int unplug)
 
 		if (!all_disk && strcmp(d_port, port_path))
 			continue;
+		disk_umount_failed = 0;
 
 		memset(nvram_name, 0, 32);
 		sprintf(nvram_name, "usb_path%s_removed", disk_info->port);
@@ -4903,7 +5126,10 @@ int __ejusb_main(const char *port_path, int unplug)
 
 			memset(devpath, 0, 16);
 			sprintf(devpath, "/dev/%s", partition_info->device);
-			umount_partition(devpath, 0, NULL, NULL, EFH_HP_REMOVE);
+			if (umount_partition(devpath, 0, NULL, NULL, EFH_HP_REMOVE)) {
+				disk_umount_failed = 1;
+				result = -4;
+			}
 		}
 
 #ifdef RTCONFIG_USB_CDROM
@@ -4913,17 +5139,17 @@ int __ejusb_main(const char *port_path, int unplug)
 			eval("sdparm", "--command=eject", devpath);
 		}
 #endif
-		if (unplug)
-			remove_usb_disk(disk_info->port);
+		if (unplug && !disk_umount_failed && remove_usb_disk(disk_info->port))
+			result = -4;
 	}
 	free_disk_data(&disk_list);
 
-	return 0;
+	return result;
 }
 
 int ejusb_main(int argc, char *argv[])
 {
-	int opt;
+	int opt, result;
 	int ports, restart_nasapps = 1, unplug = 0;
 	char *ports_str;
 
@@ -4955,7 +5181,7 @@ int ejusb_main(int argc, char *argv[])
 		}
 	}
 
-	__ejusb_main(ports_str, unplug);
+	result = __ejusb_main(ports_str, unplug);
 
 	if (restart_nasapps) {
 		_dprintf("restart_nas_services(%d): test 7.\n", getpid());
@@ -4965,7 +5191,7 @@ int ejusb_main(int argc, char *argv[])
 		_dprintf("restart_nas_services(%d) is skipped: test 7.\n", getpid());
 	}
 
-	return 0;
+	return result;
 }
 
 #ifdef RTCONFIG_DISK_MONITOR
@@ -5754,18 +5980,36 @@ void start_nfsd(void)
 #endif
 
 	/* create directories/files */
-	mkdir_if_none("/var/lib");
-	mkdir_if_none("/var/lib/nfs");
+	if (secure_root_config_dir("/var/lib") != 0 ||
+	    secure_root_config_dir("/var/lib/nfs") != 0) {
+		syslog(LOG_ERR, "NFS refusing unsafe state directory");
+		return;
+	}
 #ifdef LINUX26
-	mkdir_if_none("/var/lib/nfs/v4recovery");
+	if (secure_root_config_dir("/var/lib/nfs/v4recovery") != 0) {
+		syslog(LOG_ERR, "NFS refusing unsafe recovery directory");
+		return;
+	}
 	mount("nfsd", "/proc/fs/nfsd", "nfsd", MS_MGC_VAL, NULL);
 #endif
-	unlink("/var/lib/nfs/etab");
-	unlink("/var/lib/nfs/xtab");
-	unlink("/var/lib/nfs/rmtab");
-	close(creat("/var/lib/nfs/etab", 0644));
-	close(creat("/var/lib/nfs/xtab", 0644));
-	close(creat("/var/lib/nfs/rmtab", 0644));
+	/* create statd state directories */
+	if (secure_root_config_dir("/var/lib/nfs/sm") != 0 ||
+	    secure_root_config_dir("/var/lib/nfs/sm.bak") != 0) {
+		syslog(LOG_ERR, "NFS refusing unsafe statd directories");
+		return;
+	}
+	fp = open_root_config_file("/var/lib/nfs", "etab", 0644);
+	if (!fp)
+		return;
+	fclose(fp);
+	fp = open_root_config_file("/var/lib/nfs", "xtab", 0644);
+	if (!fp)
+		return;
+	fclose(fp);
+	fp = open_root_config_file("/var/lib/nfs", "rmtab", 0644);
+	if (!fp)
+		return;
+	fclose(fp);
 
 	/* (re-)create /etc/exports */
 	if (stat(NFS_EXPORT, &st_buf) == 0)	{

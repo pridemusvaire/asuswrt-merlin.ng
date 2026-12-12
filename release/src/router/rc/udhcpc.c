@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -136,6 +137,50 @@ nvram_set_env(const char *name, const char *env)
 	return nvram_set_check(name, evalue ? : "");
 }
 
+static int
+first_ipv4_address(const char *list, char *address, size_t address_size)
+{
+	const char *start, *end;
+	char token[INET_ADDRSTRLEN];
+	struct in_addr parsed;
+	size_t len;
+
+	if (list == NULL || address == NULL || address_size == 0)
+		return 0;
+
+	while (*list) {
+		while (*list && isspace((unsigned char)*list))
+			list++;
+		if (!*list)
+			break;
+
+		start = list;
+		while (*list && !isspace((unsigned char)*list))
+			list++;
+		end = list;
+		len = end - start;
+		if (len < sizeof(token)) {
+			memcpy(token, start, len);
+			token[len] = '\0';
+			if (inet_pton(AF_INET, token, &parsed) == 1 && len < address_size) {
+				memcpy(address, token, len + 1);
+				return 1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int
+nvram_set_env_ipv4(const char *name, const char *env)
+{
+	char address[INET_ADDRSTRLEN] = "";
+
+	first_ipv4_address(getenv(env), address, sizeof(address));
+	return nvram_set_check(name, address);
+}
+
 struct viopt_hdr {
 	unsigned int entnum;
 	unsigned char len;
@@ -243,8 +288,6 @@ expires(char *wan_ifname, unsigned int in)
 {
 	char tmp[100], prefix[sizeof("wanXXXXXXXXXX_")];
 	int unit;
-	time_t now;
-	FILE *fp;
 
 	if ((unit = wan_prefix(wan_ifname, prefix)) < 0)
 		return -1;
@@ -252,15 +295,6 @@ expires(char *wan_ifname, unsigned int in)
 		snprintf(prefix, sizeof(prefix), "wan%d_x", unit);
 
 	nvram_set_int(strcat_r(prefix, "expires", tmp), (unsigned int) uptime() + in);
-
-	snprintf(tmp, sizeof(tmp), "/tmp/udhcpc%d.expires", unit);
-	if ((fp = fopen(tmp, "w")) == NULL) {
-		perror(tmp);
-		return errno;
-	}
-	time(&now);
-	fprintf(fp, "%d", (unsigned int) now + in);
-	fclose(fp);
 
 	return 0;
 }
@@ -363,12 +397,12 @@ bound(int renew)
 
 	if (dualwan_unit__usbif(ifunit) && nvram_match(strcat_r(prefix2, "act_type", tmp2), "gobi")) {
 		changed += nvram_set_check(strcat_r(prefix, "netmask", tmp), "255.255.255.255");
-		changed += nvram_set_env(strcat_r(prefix, "gateway", tmp), "ip");
+		changed += nvram_set_env_ipv4(strcat_r(prefix, "gateway", tmp), "ip");
 	} else
 #endif
 	{
-		changed += nvram_set_env(strcat_r(prefix, "netmask", tmp), "subnet");
-		changed += nvram_set_env(strcat_r(prefix, "gateway", tmp), "router");
+		changed += nvram_set_env_ipv4(strcat_r(prefix, "netmask", tmp), "subnet");
+		changed += nvram_set_env_ipv4(strcat_r(prefix, "gateway", tmp), "router");
 	}
 
 	// always backup received dns
@@ -733,7 +767,7 @@ start_udhcpc(char *wan_ifname, int unit, pid_t *ppid)
 	char *dhcp_argv[] = { "/sbin/udhcpc",
 		"-i", wan_ifname,
 		"-p", (snprintf(pid, sizeof(pid), "/var/run/udhcpc%d.pid", unit), pid),
-		"-s", "/tmp/udhcpc_wan",
+		"-s", "/usr/libexec/rc-hooks/udhcpc_wan",
 		NULL,		/* -t2 */
 		NULL,		/* -T5 */
 		NULL,		/* -A120 */
@@ -1017,7 +1051,7 @@ start_zcip(char *wan_ifname, int unit, pid_t *ppid)
 	char *zcip_argv[] = { "/sbin/zcip",
 		"-p", (snprintf(pid, sizeof(pid), "/var/run/zcip%d.pid", unit), pid),
 		wan_ifname,
-		"/tmp/zcip",
+		"/usr/libexec/rc-hooks/zcip",
 		NULL };
 
 	return _eval(zcip_argv, NULL, 0, ppid);
@@ -1037,24 +1071,6 @@ stop_zcip(int unit)
 	/* Stop unit instance only */
 	snprintf(pid, sizeof(pid), "/var/run/zcip%d.pid", unit);
 	kill_pidfile_s(pid, SIGTERM);
-}
-
-static int
-expires_lan(char *lan_ifname, unsigned int in)
-{
-	time_t now;
-	FILE *fp;
-	char tmp[100];
-
-	time(&now);
-	snprintf(tmp, sizeof(tmp), "/tmp/udhcpc-%s.expires", lan_ifname);
-	if (!(fp = fopen(tmp, "w"))) {
-		perror(tmp);
-		return errno;
-	}
-	fprintf(fp, "%d", (unsigned int) now + in);
-	fclose(fp);
-	return 0;
 }
 
 #ifdef RTCONFIG_AMAS_WGN
@@ -1093,8 +1109,6 @@ _dprintf("%s: IFUP.\n", __FUNCTION__);
 
 		ifconfig(lan_ifname, IFUP | IFF_ALLMULTI, nvram_default_get("lan_ipaddr"), nvram_default_get("lan_netmask"));
 	}
-
-	expires_lan(lan_ifname, 0);
 
 	lan_down(lan_ifname);
 
@@ -1151,7 +1165,6 @@ bound_lan(void)
 			lanchange = 1;
 		}
 		nvram_set("lan_lease", trim_r(value));
-		expires_lan(lan_ifname, atoi(value));
 	}
 	if (nvram_get_int("lan_dnsenable_x") && (value = getenv("dns"))) {
 		if (!nvram_match("lan_dns", trim_r(value))) {
@@ -2124,7 +2137,7 @@ start_dhcp6c(void)
 	char *dhcp6c_argv[] = { "odhcp6c",
 		"-df",
 		"-R",
-		"-s", "/tmp/dhcp6c",
+		"-s", "/usr/libexec/rc-hooks/dhcp6c",
 		"-N", mode,
 		NULL, NULL,	/* -c duid */
 		NULL, NULL,	/* -P len:iaidhex */

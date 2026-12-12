@@ -3297,6 +3297,23 @@ void ledg_scheme_switch(void)
 }
 #endif
 
+int watchdog_heartbeat_dir_is_secure(void)
+{
+	struct stat st, path;
+	int fd, result = 0;
+
+	fd = open(WATCHDOG_HEARTBEAT_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 &&
+	    (st.st_mode & 07777) == 0700 &&
+	    lstat(WATCHDOG_HEARTBEAT_DIRECTORY, &path) == 0 &&
+	    S_ISDIR(path.st_mode) && path.st_dev == st.st_dev && path.st_ino == st.st_ino)
+		result = 1;
+	close(fd);
+	return result;
+}
+
 void btn_check(void)
 {
 #ifdef RTCONFIG_WIFI_SON
@@ -3304,7 +3321,8 @@ void btn_check(void)
 	char *argv[]={"/sbin/delay_exec","4","rc rc_service restart_allnet",NULL};
 #endif
 
-	eval("touch", "/tmp/watchdog_heartbeat");
+	if (watchdog_heartbeat_dir_is_secure())
+		eval("touch", WATCHDOG_HEARTBEAT_FILE);
 
 	if (handle_btn_in_mfg())
 		return;
@@ -5019,15 +5037,7 @@ end_of_wl_sched:
 			{
 				if (timecheck_reboot(reboot_schedule))
 				{
-					char reboot[sizeof("255")];
-					char upgrade[sizeof("255")];
-
-					memset(reboot, 0, sizeof("255"));
-					memset(upgrade, 0, sizeof("255"));
-					f_read_string("/tmp/reboot", reboot, sizeof(reboot));
-					f_read_string("/tmp/upgrade", upgrade, sizeof(upgrade));
-
-					if (atoi(reboot) || atoi(upgrade))
+					if (rc_reboot_flag_is_set() || rc_upgrade_flag_is_set())
 						return;
 
 					nvram_set("sys_reboot_reason", "rbt_scheduler");
@@ -6944,7 +6954,7 @@ void regular_ddns_check(void)
 	//_dprintf("WAN IP change!\n");
 	if (wan_unit != last_unit) {
 #ifndef RTCONFIG_INADYN
-		unlink("/tmp/ddns.cache");
+		ddns_cache_clear();
 #else
 		system("rm -f /var/cache/inadyn/*.cache");
 #endif
@@ -7076,7 +7086,7 @@ void ddns_check(void)
 
 	if (wan_unit != last_unit) {
 #ifndef RTCONFIG_INADYN
-		unlink("/tmp/ddns.cache");
+		ddns_cache_clear();
 #else
 		system("rm -f /var/cache/inadyn/*.cache");
 #endif
@@ -7366,6 +7376,75 @@ void dnsmasq_check()
 #endif
 }
 
+#ifdef CONFIG_BCMWL5
+static int nas_wpa_bss_enabled(int idx, int unit, int subunit, void *param)
+{
+	const char *mode = nvram_safe_get(wl_nvname("mode", unit, subunit));
+	const char *auth_mode = nvram_safe_get(wl_nvname("auth_mode_x", unit, subunit));
+
+	if (!nvram_get_int(wl_nvname("radio", unit, 0)) ||
+	    !strcmp(mode, "sta") || !strcmp(mode, "wet") || !strcmp(mode, "psta"))
+		return 0;
+	return strstr(auth_mode, "wpa") != NULL || strstr(auth_mode, "psk") != NULL;
+}
+
+static void nas_eapd_check(void)
+{
+	static int missing = 0;
+	static time_t last_restart = 0;
+	time_t now;
+
+	if (!nvram_match("success_start_service", "1") || rc_upgrade_flag_is_set())
+		return;
+#ifdef RTCONFIG_BRCM_HOSTAPD
+	if (!nvram_match("hapd_enable", "0"))
+		return;
+#endif
+	if (!foreach_wif(1, NULL, nas_wpa_bss_enabled)) {
+		missing = 0;
+		return;
+	}
+	if (pids("nas") && pids("eapd")) {
+		missing = 0;
+		return;
+	}
+	if (++missing < 2)
+		return;
+	missing = 0;
+
+	now = time(NULL);
+	if (last_restart && now >= last_restart && now - last_restart < 60)
+		return;
+	last_restart = now;
+	logmessage("watchdog", "nas or eapd is missing, restarting wireless authentication");
+	notify_rc("restart_nas");
+}
+#endif
+
+#if defined(RTCONFIG_MDNS)
+static void mdns_check(void)
+{
+	static int missing = 0;
+
+	if (!nvram_match("success_start_service", "1") || rc_upgrade_flag_is_set())
+		return;
+#ifdef RTAC68U
+	if (!hw_usb_cap())
+		return;
+#endif
+	if (pids("avahi-daemon")) {
+		missing = 0;
+		return;
+	}
+	/* Require two consecutive misses so a restart_mdns in progress is not raced */
+	if (++missing < 2)
+		return;
+	missing = 0;
+	logmessage("watchdog", "avahi-daemon died, restarting");
+	notify_rc("start_mdns");
+}
+#endif
+
 #if defined(RPAX56)
 void amas_linkctrl()
 {
@@ -7583,14 +7662,15 @@ void syslog_commit_check(void)
 #if defined(RTCONFIG_USB_MODEM)
 void modem_log_check(void) {
 #define MODEMLOG_FILE "/tmp/usb.log"
+#define MODEMLOG_TEMP "/tmp/ppp/usb.log-1"
 #define MAX_MODEMLOG_LINE 3
 	FILE *fp;
-	char cmd[64], var[16];
+	char cmd[128], var[16];
 	int line = 0;
 
 	if (++log_modem_count >= LOG_MODEM_PERIOD) {
-		snprintf(cmd, 64, "cat %s |wc -l", MODEMLOG_FILE);
-		if ((fp = popen("cat /tmp/usb.log |wc -l", "r")) != NULL) {
+		snprintf(cmd, sizeof(cmd), "cat %s |wc -l", MODEMLOG_FILE);
+		if ((fp = popen(cmd, "r")) != NULL) {
 			var[0] = '\0';
 			while(fgets(var, 16, fp)) {
 				line = safe_atoi(var);
@@ -7598,13 +7678,13 @@ void modem_log_check(void) {
 			pclose(fp);
 
 			if (line > MAX_MODEMLOG_LINE) {
-				snprintf(cmd, 64, "cat %s |tail -n %d > %s-1", MODEMLOG_FILE, MAX_MODEMLOG_LINE, MODEMLOG_FILE);
+				snprintf(cmd, sizeof(cmd), "cat %s |tail -n %d > %s", MODEMLOG_FILE, MAX_MODEMLOG_LINE, MODEMLOG_TEMP);
 				system(cmd);
 
-				snprintf(cmd, 64, "mv %s-1 %s", MODEMLOG_FILE, MODEMLOG_FILE);
+				snprintf(cmd, sizeof(cmd), "mv %s %s", MODEMLOG_TEMP, MODEMLOG_FILE);
 				system(cmd);
 
-				snprintf(cmd, 64, "rm -f %s-1", MODEMLOG_FILE);
+				snprintf(cmd, sizeof(cmd), "rm -f %s", MODEMLOG_TEMP);
 				system(cmd);
 			}
 		}
@@ -8623,15 +8703,7 @@ void onboarding_check()
 #ifdef RTCONFIG_CFGSYNC
 void cfgsync_check()
 {
-	char reboot[sizeof("255")];
-	char upgrade[sizeof("255")];
-
-	memset(reboot, 0, sizeof("255"));
-	memset(upgrade, 0, sizeof("255"));
-	f_read_string("/tmp/reboot", reboot, sizeof(reboot));
-	f_read_string("/tmp/upgrade", upgrade, sizeof(upgrade));
-	
-	if (atoi(reboot) || atoi(upgrade))
+	if (rc_reboot_flag_is_set() || rc_upgrade_flag_is_set())
 		return;
 
 	if (repeater_mode() || mediabridge_mode() || psr_mode())
@@ -10127,6 +10199,12 @@ wdp:
 	networkmap_check();
 	httpd_check();
 	dnsmasq_check();
+#ifdef CONFIG_BCMWL5
+	nas_eapd_check();
+#endif
+#if defined(RTCONFIG_MDNS)
+	mdns_check();
+#endif
 #ifdef RTCONFIG_NEW_USER_LOW_RSSI
 	roamast_check();
 #endif
@@ -10236,11 +10314,6 @@ wdp:
 #endif
 #ifdef HND_ROUTER
 	udhcpc_check();
-#endif
-#if 1   /* Do Function Test Script */
-		if(nvram_match("ci", "1")){
-			system("sh /tmp/mnt/sda1/auto_test.sh");
-		}
 #endif
 #ifdef RTCONFIG_FRS_FEEDBACK
 	feedback_check();

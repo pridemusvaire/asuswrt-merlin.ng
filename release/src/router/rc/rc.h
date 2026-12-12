@@ -15,7 +15,14 @@
 #ifndef __RC_H__
 #define __RC_H__
 
+/* O_DIRECTORY and O_NOFOLLOW are architecture specific (the x86 values mean
+ * O_DIRECT and O_LARGEFILE on ARM) and the 2011 uclibc headers define them
+ * only under _GNU_SOURCE. Never substitute a value here: a file that includes
+ * a system header before rc.h must define _GNU_SOURCE first, or it fails to
+ * compile instead of silently losing its symlink protection. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <rtconfig.h>
 #include <stdio.h>
@@ -87,6 +94,8 @@ void get_ext_phy_id();
 
 #define IFUP (IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST)
 #define IFFDOWN (1 << 0) /* Interface is down */
+#define WATCHDOG_HEARTBEAT_DIRECTORY "/tmp/watchdog"
+#define WATCHDOG_HEARTBEAT_FILE WATCHDOG_HEARTBEAT_DIRECTORY "/heartbeat"
 
 #if LINUX_KERNEL_VERSION >= KERNEL_VERSION(3,2,0)
 #define USBCOMMON_MOD	"usb-common"
@@ -257,8 +266,10 @@ static inline int before(int ver1, int ver2)
 #define is_phyconnected() (nvram_match("link_wan","1"))
 #endif
 
-#define NAT_RULES	"/tmp/nat_rules"
-#define REDIRECT_RULES	"/tmp/redirect_rules"
+#define FIREWALL_RULES_DIR "/tmp/ppp/firewall"
+#define FIREWALL_RULES(name) FIREWALL_RULES_DIR "/" name
+#define NAT_RULES	FIREWALL_RULES("nat_rules")
+#define REDIRECT_RULES	FIREWALL_RULES("redirect_rules")
 
 #ifdef RTCONFIG_CONNTRACK
 extern void conntrack_check(int action);
@@ -298,6 +309,9 @@ do {					\
 #ifdef RTCONFIG_RESTRICT_GUI
 #define BIT_RES_GUI	"0x100"
 #endif
+
+#define BIT_GUEST_IPV6	"0x200"
+#define BIT_GUEST_IPV4	"0x400"
 
 #define PROC_SCSI_ROOT	"/proc/scsi"
 #define USB_STORAGE	"usb-storage"
@@ -1329,6 +1343,10 @@ extern void dsl_defaults_x();
 // init.c
 extern int init_main(int argc, char *argv[]);
 extern int reboothalt_main(int argc, char *argv[]);
+extern int rc_reboot_flag_set(void);
+extern int rc_reboot_flag_is_set(void);
+extern int rc_upgrade_flag_set(void);
+extern int rc_upgrade_flag_is_set(void);
 extern int console_main(int argc, char *argv[]);
 extern int limit_page_cache_ratio(int ratio);
 extern int init_nvram(void);
@@ -1482,6 +1500,9 @@ extern void start_lan_wl(void);
 extern void restart_wl(void);
 extern void lanaccess_mssid(const char *ifname_in, int mode);
 extern void lanaccess_wl(void);
+#ifdef CONFIG_BCMWL5
+extern void guest_arp_filter_refresh(void);
+#endif
 #ifdef RTCONFIG_FBWIFI
 extern void stop_fbwifi_check();
 extern void start_fbwifi_check();
@@ -1667,6 +1688,7 @@ extern void set_codel_patch(void);
 extern void remove_codel_patch(void);
 extern int start_iQos(void);
 extern void stop_iQos(void);
+extern int rc_qos_workdir_prepare(void);
 extern void del_iQosRules(void);
 extern int add_iQosRules(char *pcWANIF);
 extern void del_EbtablesRules(void);
@@ -1792,6 +1814,7 @@ extern void auto_firmware_check_merlin();
 
 // check_watchdog.c
 extern int check_watchdog_main(int argc, char *argv[]);
+extern int watchdog_heartbeat_dir_is_secure(void);
 extern int fwupg_flashing_main(int argc, char *argv[]);
 
 // usbled.c
@@ -1975,7 +1998,7 @@ extern void start_usblpsrv(void);
 extern int ejusb_main(int argc, char *argv[]);
 extern int __ejusb_main(const char *port_path, int unplug);
 extern void webdav_account_default(void);
-extern void remove_storage_main(int shutdn);
+extern int remove_storage_main(int shutdn);
 #ifndef RTCONFIG_NO_USBPORT
 extern int start_usbled(void);
 extern int stop_usbled(void);
@@ -2005,7 +2028,10 @@ extern void start_wsdd(void);
 extern void start_nfsd(void);
 extern void restart_nfsd(void);
 extern void stop_nfsd(void);
+extern int secure_root_config_dir(const char *path);
+extern FILE *open_root_config_file(const char *directory, const char *name, mode_t mode);
 #endif
+extern int mkdir_if_none_mode(const char *path, unsigned int mode);
 #ifdef RTCONFIG_WEBDAV
 extern void stop_webdav(void);
 extern void stop_all_webdav(void);
@@ -2511,6 +2537,7 @@ extern int update_asus_ddns_token_main(int argc, char *argv[]);
 #endif
 extern void stop_ddns(void);
 extern int start_ddns(char *caller);
+extern int ddns_cache_clear(void);
 extern void refresh_ntpc(void);
 extern void start_hotplug2(void);
 extern void stop_hotplug2(void);
@@ -2614,6 +2641,8 @@ extern int start_cnid_metad(void);
 extern void stop_cnid_metad(int force);
 extern int start_avahi_daemon(void);
 extern void stop_avahi_daemon(void);
+extern int secure_root_config_dir(const char *path);
+extern FILE *open_root_config_file(const char *directory, const char *name, mode_t mode);
 #endif
 #ifdef RTCONFIG_QUAGGA
 extern void stop_quagga(void);
@@ -3228,6 +3257,10 @@ extern void am_setup_email_info();
 extern int start_letsencrypt(void);
 extern int stop_letsencrypt(void);
 extern int le_acme_main(int argc, char **argv);
+extern int le_workdir_prepare(void);
+extern int le_fw_script_is_safe(void);
+extern int start_letsencrypt_safe(void);
+extern int le_acme_main_safe(int argc, char **argv);
 extern int copy_le_certificate(char *dst_cert, char *dst_key);
 extern int is_correct_le_certificate(char *cert_path);
 extern void run_le_fw_script(void);

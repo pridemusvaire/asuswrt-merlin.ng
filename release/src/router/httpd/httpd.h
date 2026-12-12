@@ -51,7 +51,10 @@
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
 
-#define IPV6_CLIENT_LIST        "/tmp/ipv6_client_list"
+#define IPV6_CLIENT_LIST        "/tmp/httpd/ipv6_client_list"
+
+extern int httpd_ensure_temp_dir(void);
+extern int httpd_create_tempfile(char *path, size_t path_size);
 
 /* Generic MIME type handler */
 struct mime_handler {
@@ -78,8 +81,8 @@ struct useful_redirect_list {
 };
 
 extern struct useful_redirect_list useful_redirect_lists[];
-
-#ifdef RTCONFIG_AMAS
+/* AMAS dirty fix */
+#if 1//def RTCONFIG_AMAS
 struct AiMesh_whitelist {
 	char *pattern;
 	char *mime_type;
@@ -161,6 +164,7 @@ struct REPLACE_TAG_S {
 #define WEB_NOREFERER	5
 #define REFERERFAIL	6
 #define LOGINLOCK	7
+#define LOGINRETRY	12
 #define ISLOGOUT	8
 #define NOLOGIN		9
 #ifdef RTCONFIG_CAPTCHA
@@ -416,6 +420,7 @@ extern int is_firsttime(void);
 extern char *generate_token(char *token_buf, size_t length);
 extern int match( const char* pattern, const char* string );
 extern int match_one( const char* pattern, int patternlen, const char* string );
+extern void send_error( int status, char* title, char* extra_header, char* text );
 extern void send_page( int status, char* title, char* extra_header, char* text , int fromapp);
 extern void send_content_page( int status, char* title, char* extra_header, char* text , int fromapp);
 extern char *get_referrer(char *referer, char *auth_referer, size_t length);
@@ -446,6 +451,7 @@ extern int uaddr_is_equal(uaddr *a, uaddr *b);
 extern uaddr *uaddr_getpeer(webs_t wp, uaddr *uip);
 
 /* web.c */
+extern int valid_dhcp_lease_fields(const char *hwaddr, const char *hostname);
 extern int ej_lan_leases(int eid, webs_t wp, int argc, char_t **argv);
 extern int get_nat_vserver_table(int eid, webs_t wp, int argc, char_t **argv);
 extern int ej_route_table(int eid, webs_t wp, int argc, char_t **argv);
@@ -470,6 +476,8 @@ extern void set_referer_host(void);
 extern int check_xss_blacklist(char* para, int check_www);
 extern int check_cmd_whitelist(char* para);
 extern int useful_redirect_page(char *next_page);
+extern int httpd_login_redirect_page_valid(char *page);
+extern int httpd_login_redirect_value_valid(const char *value);
 extern char* reverse_str( char *str );
 #ifdef RTCONFIG_AMAS
 extern int check_AiMesh_whitelist(char *page);
@@ -556,6 +564,12 @@ extern char* ipisdomain(char* hostname, char* str);
 extern char* iscap(char* str);
 #endif
 extern int referer_check(char* referer, int fromapp_flag);
+extern int httpd_check_request_origin(void);
+#ifdef RTCONFIG_IPSEC
+extern int httpd_ipsec_upload_ok(void);
+#endif
+extern const char *httpd_get_csrf_token(void);
+extern int httpd_check_csrf_token(const char *token);
 extern int auth_check(char* url, char* file, char* cookies, int fromapp_flag, int *add_count);
 extern int check_noauth_referrer(char* referer, int fromapp_flag);
 extern char current_page_name[128];
@@ -598,9 +612,6 @@ extern void switch_ledg(int action);
 #endif
 extern int get_external_ip(void);
 extern int get_rtinfo();
-extern void clean_ban_ip_timeout();
-extern int filter_ban_ip();
-extern void slowloris_check();
 extern void slow_post_read_check();
 extern int check_chpass_auth(char *cur_username, char *cur_passwd);
 extern void reg_default_final_token();
@@ -608,8 +619,19 @@ extern int get_wl_nband_list();
 extern int b64_decode(const char* str, unsigned char* space, int size);
 extern int last_time_lock_warning(void);
 extern int check_lock_status(time_t *dt);
+extern unsigned int httpd_login_attempts(void);
+extern int httpd_login_status(time_t *elapsed);
+extern int httpd_login_failed(int error_status);
+extern int httpd_login_captcha_failed(void);
+extern int httpd_login_attempt_admit(unsigned int *retry_after);
+extern void httpd_login_notify(const char *address);
+extern void httpd_login_reset(void);
 extern char *wl_nband_to_wlx(char *nv_name, char *wl_name, size_t len);
-extern int gen_asus_token_cookie(char *asus_token, int asus_token_len, char *token_cookie, int cookie_len);
+extern int httpd_gen_asus_token_cookie(char *token, size_t token_size, char *cookie, size_t cookie_size);
+extern void browser_session_register(const char *token, int fromapp, int authenticated);
 extern void check_lock_state();
 extern void gen_random_string_v2(char *out, size_t len);
+#ifdef RTCONFIG_FRR
+#include "frr_web.h"
+#endif
 #endif /* _httpd_h_ */

@@ -6,6 +6,7 @@ CFLAGS += -DBCM49XX
 endif
 endif
 CFLAGS += -Wall $(if $(RTCONFIG_DEBUG),-g,-Os) $(EXTRACFLAGS)
+CFLAGS += $(NETWORK_DAEMON_HARDEN_CFLAGS)
 CFLAGS += -I. -I$(TOP)/shared -I$(SRCBASE)/include -I$(TOP)/networkmap
 ifneq ($(HND_ROUTER),y)
 CFLAGS += -idirafter$(LINUXDIR)/include
@@ -82,6 +83,7 @@ LDFLAGS = -L$(TOP_PLATFORM)/nvram${BCMEX} -lnvram -L$(TOP)/shared -lshared -lcry
 else
 LDFLAGS = -L$(TOP_PLATFORM)/nvram${BCMEX}${EX7} -lnvram -L$(TOP)/shared -lshared -lcrypt -ldl
 endif
+LDFLAGS += $(NETWORK_DAEMON_HARDEN_LDFLAGS)
 
 ifeq ($(HND_ROUTER),y)
 CFLAGS += -I$(HND_SRC)/userspace/public/include -I$(HND_SRC)/userspace/public/include/linux -I$(HND_SRC)/userspace/private/include
@@ -318,7 +320,7 @@ endif
 OBJS := rc.o init.o interface.o lan.o wireless.o $(if $(RTCONFIG_SOFTWIRE46), s46comm.o) wan.o pppd.o auth.o services.o
 OBJS += firewall.o ppp.o services.o common.o
 OBJS += watchdog.o check_watchdog.o fwupg_flashing.o $(if $(RTCONFIG_MULTIWAN_CFG),qos_multiwan.o,qos.o) udhcpc.o ate.o
-OBJS += format.o
+OBJS += format.o acs_guard.o acs_guard_core.o
 ifeq ($(RTCONFIG_SINGLEIMG_B),y)
 OBJS += fwupg_flashing.o
 endif
@@ -968,8 +970,21 @@ endif
 
 all: PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
 
+$(OBJS): | PB
+
 PB:
-	[ ! -d prebuild ] || cp prebuild/*.o ./
+	@if [ -d prebuild ]; then \
+		for object in prebuild/*.o; do \
+			[ -f "$$object" ] || continue; \
+			source=$${object#prebuild/}; \
+			source=$${source%.o}.c; \
+			if [ -f "$$source" ]; then \
+				echo "[rc] Skipping $$object; building $$source"; \
+			else \
+				cp "$$object" ./; \
+			fi; \
+		done; \
+	fi
 
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 $(WPS_PBCD): $(OBJS_WPS_PBCD)
@@ -1017,6 +1032,13 @@ endif
 	@cd $(INSTALLDIR)/sbin && ln -sf rc reboot
 	@cd $(INSTALLDIR)/sbin && ln -sf rc halt
 	@cd $(INSTALLDIR)/sbin && ln -sf rc netool
+	install -d -m 0755 $(INSTALLDIR)/usr/libexec/rc-hooks
+	ln -sf /sbin/rc $(INSTALLDIR)/usr/libexec/rc-hooks/udhcpc_wan
+	ln -sf /sbin/rc $(INSTALLDIR)/usr/libexec/rc-hooks/zcip
+	ln -sf /sbin/rc $(INSTALLDIR)/usr/libexec/rc-hooks/wpa_cli
+ifeq ($(RTCONFIG_IPV6),y)
+	ln -sf /sbin/rc $(INSTALLDIR)/usr/libexec/rc-hooks/dhcp6c
+endif
 ifeq ($(HND_ROUTER),y)
 	@cd $(INSTALLDIR)/sbin && ln -sf rc hnd-write
 	@cd $(INSTALLDIR)/sbin && ln -sf rc hnd-erase
@@ -1860,9 +1882,11 @@ tr069.o:
 endif
 endif
 
+ifeq ($(wildcard ./dhcpc_vc_query.c),)
 ifneq ($(wildcard ./prebuild/dhcpc_vc_query.o),)
 dhcpc_vc_query.o:
 	@-cp -f ./prebuild/dhcpc_vc_query.o .
+endif
 endif
 
 ifeq ($(RTCONFIG_AMAS),y)

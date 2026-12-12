@@ -613,7 +613,7 @@ function ovpnFileChecker(){
 				else if(vpn_upload_state > 0){
 					document.getElementById("importOvpnFile").innerHTML = "Warning!";
 					missing = upload_build_report(vpn_upload_state);
-					alert("Warning (" + vpn_upload_state +") while importing file - you will need to manually provide the " + missing.replace(/,\s*$/, "") + " content, on the keys/certificates page.");
+					alert("Warning (" + vpn_upload_state + ") while importing file: " + missing.replace(/,\s*$/, "") + ". Review the warning and provide any missing key material on the keys/certificates page.");
 					setTimeout("location.href='Advanced_OpenVPNClient_Content.asp';", 3000);
 				}
 				else{
@@ -639,6 +639,8 @@ function upload_build_report(ret){
 		missing += "CRL, ";
 	if (ret & 32)
 		missing += "Extra certificate, "
+	if (ret & 64)
+		missing += "Unsafe directives were rejected, ";
 	return missing;
 }
 
@@ -743,7 +745,7 @@ function showConnStatus() {
 			if (policy_ori == 0)
 	                        code = "Connected (Local: "+ localip + " - Internet not redirected)";
 			else
-				code = "Connected (Local: "+ localip + " - Public: " + remoteip + ") <a href='#' style='padding-left:12px;text-decoration:underline;' onclick='refreshVPNIP();'>Refresh</a>";
+				code = "Connected (Local: "+ localip + " - Public: " + htmlEnDeCode.htmlEncode(remoteip) + ") <a href='#' style='padding-left:12px;text-decoration:underline;' onclick='refreshVPNIP();'>Refresh</a>";
 			break;
 		case "-1":
 			switch (client_errno) {

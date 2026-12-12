@@ -193,6 +193,76 @@ struct l2tp_session *l2tp_session_find(struct net *net, struct l2tp_tunnel *tunn
 }
 EXPORT_SYMBOL_GPL(l2tp_session_find);
 
+/* Look up a session and hold it while the caller uses the returned pointer. */
+struct l2tp_session *l2tp_session_find_get(struct l2tp_tunnel *tunnel,
+					   u32 session_id)
+{
+	struct hlist_head *session_list;
+	struct l2tp_session *session;
+	struct hlist_node *walk;
+
+	if (tunnel == NULL)
+		return NULL;
+
+	session_list = l2tp_session_id_hash(tunnel, session_id);
+	read_lock_bh(&tunnel->hlist_lock);
+	hlist_for_each_entry(session, walk, session_list, hlist) {
+		if (session->session_id == session_id &&
+		    atomic_inc_not_zero(&session->ref_count)) {
+			read_unlock_bh(&tunnel->hlist_lock);
+			return session;
+		}
+	}
+	read_unlock_bh(&tunnel->hlist_lock);
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(l2tp_session_find_get);
+
+/* Look up a session, hold it, and optionally hold its private context. */
+struct l2tp_session *l2tp_session_get(struct net *net,
+				      struct l2tp_tunnel *tunnel,
+				      u32 session_id, int do_ref)
+{
+	struct hlist_head *session_list;
+	struct l2tp_session *session;
+	struct hlist_node *walk;
+
+	if (tunnel == NULL) {
+		struct l2tp_net *pn = l2tp_pernet(net);
+
+		session_list = l2tp_session_id_hash_2(pn, session_id);
+		rcu_read_lock_bh();
+		hlist_for_each_entry_rcu(session, walk, session_list, global_hlist) {
+			if (session->session_id == session_id) {
+				l2tp_session_inc_refcount(session);
+				if (do_ref && session->ref)
+					(*session->ref)(session);
+				rcu_read_unlock_bh();
+				return session;
+			}
+		}
+		rcu_read_unlock_bh();
+		return NULL;
+	}
+
+	session_list = l2tp_session_id_hash(tunnel, session_id);
+	read_lock_bh(&tunnel->hlist_lock);
+	hlist_for_each_entry(session, walk, session_list, hlist) {
+		if (session->session_id == session_id) {
+			l2tp_session_inc_refcount(session);
+			if (do_ref && session->ref)
+				(*session->ref)(session);
+			read_unlock_bh(&tunnel->hlist_lock);
+			return session;
+		}
+	}
+	read_unlock_bh(&tunnel->hlist_lock);
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(l2tp_session_get);
+
 struct l2tp_session *l2tp_session_find_nth(struct l2tp_tunnel *tunnel, int nth)
 {
 	int hash;
@@ -261,6 +331,26 @@ struct l2tp_tunnel *l2tp_tunnel_find(struct net *net, u32 tunnel_id)
 	return NULL;
 }
 EXPORT_SYMBOL_GPL(l2tp_tunnel_find);
+
+/* Lookup a tunnel and hold it while the caller uses the returned pointer. */
+struct l2tp_tunnel *l2tp_tunnel_find_get(struct net *net, u32 tunnel_id)
+{
+	struct l2tp_tunnel *tunnel;
+	struct l2tp_net *pn = l2tp_pernet(net);
+
+	rcu_read_lock_bh();
+	list_for_each_entry_rcu(tunnel, &pn->l2tp_tunnel_list, list) {
+		if (tunnel->tunnel_id == tunnel_id &&
+		    atomic_inc_not_zero(&tunnel->ref_count)) {
+			rcu_read_unlock_bh();
+			return tunnel;
+		}
+	}
+	rcu_read_unlock_bh();
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(l2tp_tunnel_find_get);
 
 struct l2tp_tunnel *l2tp_tunnel_find_nth(struct net *net, int nth)
 {
@@ -500,7 +590,8 @@ static inline int l2tp_verify_udp_checksum(struct sock *sk,
  * Caller must already have parsed the frame and determined that it is
  * a data (not control) frame before coming here. Fields up to the
  * session-id have already been parsed and ptr points to the data
- * after the session-id.
+ * after the session-id. The caller must hold a session reference and, when
+ * required, its private context reference.
  */
 void l2tp_recv_common(struct l2tp_session *session, struct sk_buff *skb,
 		      unsigned char *ptr, unsigned char *optr, u16 hdrflags,
@@ -509,14 +600,6 @@ void l2tp_recv_common(struct l2tp_session *session, struct sk_buff *skb,
 	struct l2tp_tunnel *tunnel = session->tunnel;
 	int offset;
 	u32 ns, nr;
-
-	/* The ref count is increased since we now hold a pointer to
-	 * the session. Take care to decrement the refcnt when exiting
-	 * this function from now on...
-	 */
-	l2tp_session_inc_refcount(session);
-	if (session->ref)
-		(*session->ref)(session);
 
 	/* Parse and check optional cookie */
 	if (session->peer_cookie_len > 0) {
@@ -688,8 +771,6 @@ void l2tp_recv_common(struct l2tp_session *session, struct sk_buff *skb,
 	/* Try to dequeue as many skbs from reorder_q as we can. */
 	l2tp_recv_dequeue(session);
 
-	l2tp_session_dec_refcount(session);
-
 	return;
 
 discard:
@@ -699,7 +780,6 @@ discard:
 	if (session->deref)
 		(*session->deref)(session);
 
-	l2tp_session_dec_refcount(session);
 }
 EXPORT_SYMBOL(l2tp_recv_common);
 
@@ -795,16 +875,22 @@ int l2tp_udp_recv_core(struct l2tp_tunnel *tunnel, struct sk_buff *skb,
 	}
 
 	/* Find the session context */
-	session = l2tp_session_find(tunnel->l2tp_net, tunnel, session_id);
+	session = l2tp_session_get(tunnel->l2tp_net, tunnel, session_id, 1);
 	if (!session || !session->recv_skb) {
 		/* Not found? Pass to userspace to deal with */
 		PRINTK(tunnel->debug, L2TP_MSG_DATA, KERN_INFO,
 		       "%s: no session found (%u/%u). Passing up.\n",
 		       tunnel->name, tunnel_id, session_id);
+		if (session != NULL) {
+			if (session->deref)
+				(*session->deref)(session);
+			l2tp_session_dec_refcount(session);
+		}
 		goto error;
 	}
 
 	l2tp_recv_common(session, skb, ptr, optr, hdrflags, length, payload_hook);
+	l2tp_session_dec_refcount(session);
 
 	return 0;
 
@@ -1120,6 +1206,10 @@ void l2tp_tunnel_destruct(struct sock *sk)
 	PRINTK(tunnel->debug, L2TP_MSG_CONTROL, KERN_INFO,
 	       "%s: closing...\n", tunnel->name);
 
+	write_lock_bh(&tunnel->hlist_lock);
+	tunnel->closing = 1;
+	write_unlock_bh(&tunnel->hlist_lock);
+
 	/* Close all sessions */
 	l2tp_tunnel_closeall(tunnel);
 
@@ -1134,7 +1224,9 @@ void l2tp_tunnel_destruct(struct sock *sk)
 	}
 
 	/* Remove hooks into tunnel socket */
+	write_lock_bh(&tunnel->hlist_lock);
 	tunnel->sock = NULL;
+	write_unlock_bh(&tunnel->hlist_lock);
 	sk->sk_destruct = tunnel->old_sk_destruct;
 	sk->sk_user_data = NULL;
 
@@ -1349,6 +1441,20 @@ int l2tp_tunnel_create(struct net *net, int fd, int version, u32 tunnel_id, u32 
 	/* Quick sanity checks */
 	switch (encap) {
 	case L2TP_ENCAPTYPE_UDP:
+		err = -EAFNOSUPPORT;
+		if (sk->sk_family != PF_INET) {
+			printk(KERN_ERR "tunl %hu: fd %d wrong family, got %d, expected %d\n",
+			       tunnel_id, fd, sk->sk_family, PF_INET);
+			goto err;
+		}
+
+		err = -ESOCKTNOSUPPORT;
+		if (sk->sk_type != SOCK_DGRAM) {
+			printk(KERN_ERR "tunl %hu: fd %d wrong socket type, got %d, expected %d\n",
+			       tunnel_id, fd, sk->sk_type, SOCK_DGRAM);
+			goto err;
+		}
+
 		err = -EPROTONOSUPPORT;
 		if (sk->sk_protocol != IPPROTO_UDP) {
 			printk(KERN_ERR "tunl %hu: fd %d wrong protocol, got %d, expected %d\n",
@@ -1468,6 +1574,36 @@ int l2tp_tunnel_delete(struct l2tp_tunnel *tunnel)
 }
 EXPORT_SYMBOL_GPL(l2tp_tunnel_delete);
 
+/* Remove a session from the core lookup hashes without freeing it. */
+void __l2tp_session_unhash(struct l2tp_session *session)
+{
+	struct l2tp_tunnel *tunnel = session->tunnel;
+
+	if (tunnel == NULL)
+		return;
+
+	write_lock_bh(&tunnel->hlist_lock);
+	if (!hlist_unhashed(&session->hlist))
+		hlist_del_init(&session->hlist);
+	write_unlock_bh(&tunnel->hlist_lock);
+
+	if (tunnel->version != L2TP_HDR_VER_2) {
+		struct l2tp_net *pn = l2tp_pernet(tunnel->l2tp_net);
+		int removed = 0;
+
+		spin_lock_bh(&pn->l2tp_session_hlist_lock);
+		if (!hlist_unhashed(&session->global_hlist)) {
+			hlist_del_init_rcu(&session->global_hlist);
+			removed = 1;
+		}
+		spin_unlock_bh(&pn->l2tp_session_hlist_lock);
+
+		if (removed)
+			synchronize_rcu();
+	}
+}
+EXPORT_SYMBOL_GPL(__l2tp_session_unhash);
+
 /* Really kill the session.
  */
 void l2tp_session_free(struct l2tp_session *session)
@@ -1480,20 +1616,7 @@ void l2tp_session_free(struct l2tp_session *session)
 	if (tunnel != NULL) {
 		BUG_ON(tunnel->magic != L2TP_TUNNEL_MAGIC);
 
-		/* Delete the session from the hash */
-		write_lock_bh(&tunnel->hlist_lock);
-		hlist_del_init(&session->hlist);
-		write_unlock_bh(&tunnel->hlist_lock);
-
-		/* Unlink from the global hash if not L2TPv2 */
-		if (tunnel->version != L2TP_HDR_VER_2) {
-			struct l2tp_net *pn = l2tp_pernet(tunnel->l2tp_net);
-
-			spin_lock_bh(&pn->l2tp_session_hlist_lock);
-			hlist_del_init_rcu(&session->global_hlist);
-			spin_unlock_bh(&pn->l2tp_session_hlist_lock);
-			synchronize_rcu();
-		}
+		__l2tp_session_unhash(session);
 
 		if (session->session_id != 0)
 			atomic_dec(&l2tp_session_count);
@@ -1549,6 +1672,8 @@ EXPORT_SYMBOL_GPL(l2tp_session_set_header_len);
 struct l2tp_session *l2tp_session_create(int priv_size, struct l2tp_tunnel *tunnel, u32 session_id, u32 peer_session_id, struct l2tp_session_cfg *cfg)
 {
 	struct l2tp_session *session;
+	struct l2tp_net *pn;
+	struct sock *sock;
 
 	session = kzalloc(sizeof(struct l2tp_session) + priv_size, GFP_KERNEL);
 	if (session != NULL) {
@@ -1595,30 +1720,33 @@ struct l2tp_session *l2tp_session_create(int priv_size, struct l2tp_tunnel *tunn
 
 		l2tp_session_set_header_len(session, tunnel->version);
 
-		/* Bump the reference count. The session context is deleted
-		 * only when this drops to zero.
-		 */
+		/* Serialize the live-socket check and references with teardown. */
+		write_lock_bh(&tunnel->hlist_lock);
+		sock = tunnel->sock;
+		if (tunnel->closing || sock == NULL ||
+		    !atomic_inc_not_zero(&sock->sk_refcnt)) {
+			write_unlock_bh(&tunnel->hlist_lock);
+			kfree(session);
+			return NULL;
+		}
+
+		/* The session context is deleted only when its reference drops. */
 		l2tp_session_inc_refcount(session);
 		l2tp_tunnel_inc_refcount(tunnel);
 
-		/* Ensure tunnel socket isn't deleted */
-		sock_hold(tunnel->sock);
-
-		/* Add session to the tunnel's hash list */
-		write_lock_bh(&tunnel->hlist_lock);
+		/* Add the session before teardown can remove the tunnel's list. */
 		hlist_add_head(&session->hlist,
 			       l2tp_session_id_hash(tunnel, session_id));
-		write_unlock_bh(&tunnel->hlist_lock);
 
 		/* And to the global session list if L2TPv3 */
 		if (tunnel->version != L2TP_HDR_VER_2) {
-			struct l2tp_net *pn = l2tp_pernet(tunnel->l2tp_net);
-
+			pn = l2tp_pernet(tunnel->l2tp_net);
 			spin_lock_bh(&pn->l2tp_session_hlist_lock);
 			hlist_add_head_rcu(&session->global_hlist,
 					   l2tp_session_id_hash_2(pn, session_id));
 			spin_unlock_bh(&pn->l2tp_session_hlist_lock);
 		}
+		write_unlock_bh(&tunnel->hlist_lock);
 
 		/* Ignore management session in session count value */
 		if (session->session_id != 0)

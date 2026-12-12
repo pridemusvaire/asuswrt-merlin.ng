@@ -215,6 +215,11 @@ ip_conntrack_ipct_add(struct sk_buff *skb, u_int32_t hooknum,
 
 	if ((skb == NULL) || (ct == NULL))
 		return;
+	if (!nf_ct_is_confirmed(ct) || nf_ct_is_dying(ct))
+		return;
+	if (hooknum != NF_INET_POST_ROUTING &&
+	    (hooknum != NF_INET_PRE_ROUTING || nf_ct_l3num(ct) != NFPROTO_IPV4))
+		return;
 
 	/* Check CTF enabled */
 	if (!ip_conntrack_is_ipc_allowed(skb, hooknum))
@@ -320,6 +325,9 @@ ip_conntrack_ipct_add(struct sk_buff *skb, u_int32_t hooknum,
 		return;
 
 	memset(&ipc_entry, 0, sizeof(ipc_entry));
+#ifdef CTF_PPPOE
+	ipc_entry.pppoe_sid = -1;
+#endif
 
 	/* Init the neighboring sender address */
 	memcpy(ipc_entry.sa.octet, eth_hdr(skb)->h_source, ETH_ALEN);
@@ -395,13 +403,34 @@ ip_conntrack_ipct_add(struct sk_buff *skb, u_int32_t hooknum,
 		}
 
 		if (ipc_entry.ppp_ifp){
-			struct net_device  *pppox_tx_dev=NULL;
-			ctf_ppp_t ctfppp;
 			if (ppp_get_conn_pkt_info(ipc_entry.ppp_ifp,&ctfppp)){
 				return;
 			}
 			else {
 				if(ctfppp.psk.pppox_protocol == PX_PROTO_OE){
+#ifdef CTF_PPPOE
+					struct pppox_sock *po = ctfppp.psk.po;
+					struct net_device *pppoe_netdev;
+
+					if (ipc_entry.ppp_ifp != skb_dst(skb)->dev)
+						goto PX_PROTO_PPPOE;
+
+					if (po == NULL || po->pppoe_dev == NULL)
+						return;
+					pppoe_netdev = po->pppoe_dev;
+					ipc_entry.pppoe_sid = po->pppoe_pa.sid;
+					memcpy(ipc_entry.dhost.octet, po->pppoe_pa.remote, ETH_ALEN);
+					memcpy(ipc_entry.shost.octet, pppoe_netdev->dev_addr, ETH_ALEN);
+					if (pppoe_netdev->priv_flags & IFF_802_1Q_VLAN) {
+						ipc_entry.txif = (void *)vlan_dev_real_dev(pppoe_netdev);
+						ipc_entry.vid = vlan_dev_vlan_id(pppoe_netdev);
+						ipc_entry.action |= ((vlan_dev_vlan_flags(pppoe_netdev) & 1) ?
+						                    CTF_ACTION_TAG : CTF_ACTION_UNTAG);
+					} else {
+						ipc_entry.txif = pppoe_netdev;
+						ipc_entry.action |= CTF_ACTION_UNTAG;
+					}
+#endif
 					goto PX_PROTO_PPPOE;
 				}
 #ifdef CTF_PPTP
@@ -523,11 +552,8 @@ PX_PROTO_PPPOE:
 
 #ifdef CTF_PPPOE
 	/* For pppoe interfaces fill the session id and header add/del actions */
-	ipc_entry.pppoe_sid = -1;
 	if (skb_dst(skb)->dev->flags & IFF_POINTOPOINT) {
-		/* Transmit interface and sid will be populated by pppoe module */
 		ipc_entry.action |= CTF_ACTION_PPPOE_ADD;
-		skb->ctf_pppoe_cb[0] = 2;
 		ipc_entry.ppp_ifp = skb_dst(skb)->dev;
 		ipc_entry.tuple.sid = 0;
 	} else if ((skb->dev->flags & IFF_POINTOPOINT) && (skb->ctf_pppoe_cb[0] == 1)) {
@@ -662,16 +688,6 @@ PX_PROTO_PPTP_L2TP:
 #endif
 
 	ctf_ipc_add(kcih, &ipc_entry, !IPVERSION_IS_4(ipver));
-
-#ifdef CTF_PPPOE
-	if (skb->ctf_pppoe_cb[0] == 2) {
-		ctf_ipc_t *ipct;
-		ipct = ctf_ipc_lkup(kcih, &ipc_entry, ipver == 6);
-		*(uint32 *)&skb->ctf_pppoe_cb[4] = (uint32)ipct;
-		if (ipct != NULL)
-			ctf_ipc_release(kcih, ipct);
-	}
-#endif
 
 	if (!manip && IPVERSION_IS_4(ipver))
 		ct->ctf_flags |= CTF_FLAGS_ROUTE_CACHED;
@@ -1170,6 +1186,17 @@ static void death_by_timeout(unsigned long ul_conntrack)
  * OR
  * - Caller must lock nf_conntrack_lock before calling this function
  */
+static inline bool nf_ct_key_equal(struct nf_conntrack_tuple_hash *h,
+				   const struct nf_conntrack_tuple *tuple,
+				   u16 zone)
+{
+	struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(h);
+
+	return nf_ct_tuple_equal(tuple, &h->tuple) &&
+	       nf_ct_zone(ct) == zone &&
+	       nf_ct_is_confirmed(ct);
+}
+
 struct nf_conntrack_tuple_hash * BCMFASTPATH_HOST
 __nf_conntrack_find(struct net *net, u16 zone,
 		    const struct nf_conntrack_tuple *tuple)
@@ -1184,8 +1211,7 @@ __nf_conntrack_find(struct net *net, u16 zone,
 	local_bh_disable();
 begin:
 	hlist_nulls_for_each_entry_rcu(h, n, &net->ct.hash[hash], hnnode) {
-		if (nf_ct_tuple_equal(tuple, &h->tuple) &&
-		    nf_ct_zone(nf_ct_tuplehash_to_ctrack(h)) == zone) {
+		if (nf_ct_key_equal(h, tuple, zone)) {
 			NF_CT_STAT_INC(net, found);
 			local_bh_enable();
 			return h;
@@ -1224,8 +1250,7 @@ begin:
 			     !atomic_inc_not_zero(&ct->ct_general.use)))
 			h = NULL;
 		else {
-			if (unlikely(!nf_ct_tuple_equal(tuple, &h->tuple) ||
-				     nf_ct_zone(ct) != zone)) {
+			if (unlikely(!nf_ct_key_equal(h, tuple, zone))) {
 				nf_ct_put(ct);
 				goto begin;
 			}
@@ -1512,11 +1537,7 @@ struct nf_conn *nf_conntrack_alloc(struct net *net, u16 zone,
 		nf_ct_zone->id = zone;
 	}
 #endif
-	/*
-	 * changes to lookup keys must be done before setting refcnt to 1
-	 */
-	smp_wmb();
-	atomic_set(&ct->ct_general.use, 1);
+	atomic_set(&ct->ct_general.use, 0);
 	return ct;
 
 #ifdef CONFIG_NF_CONNTRACK_ZONES
@@ -1530,6 +1551,8 @@ EXPORT_SYMBOL_GPL(nf_conntrack_alloc);
 void nf_conntrack_free(struct nf_conn *ct)
 {
 	struct net *net = nf_ct_net(ct);
+
+	NF_CT_ASSERT(atomic_read(&ct->ct_general.use) == 0);
 
 	nf_ct_ext_destroy(ct);
 	atomic_dec(&net->ct.count);
@@ -1599,13 +1622,13 @@ init_conntrack(struct net *net, struct nf_conn *tmpl,
 #ifdef CONFIG_NF_CONNTRACK_SECMARK
 		ct->secmark = exp->master->secmark;
 #endif
-		nf_conntrack_get(&ct->master->ct_general);
 		NF_CT_STAT_INC(net, expect_new);
 	} else {
 		__nf_ct_try_assign_helper(ct, tmpl, GFP_ATOMIC);
 		NF_CT_STAT_INC(net, new);
 	}
 
+	nf_conntrack_get(&ct->ct_general);
 	/* Overload tuple linked list to put us in unconfirmed list. */
 	hlist_nulls_add_head_rcu(&ct->tuplehash[IP_CT_DIR_ORIGINAL].hnnode,
 		       &net->ct.unconfirmed);
@@ -2106,6 +2129,7 @@ static void nf_conntrack_cleanup_net(struct net *net)
 		schedule();
 		goto i_see_dead_people;
 	}
+	rcu_barrier();
 
 	nf_ct_free_hashtable(net->ct.hash, net->ct.hash_vmalloc,
 			     net->ct.htable_size);

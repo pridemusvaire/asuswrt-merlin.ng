@@ -232,6 +232,7 @@ int main(int argc, char *argv[])
 	int dup, same_m_pt = 0;
 	char unique_share_name[PATH_MAX];
 	int st_samba_mode = nvram_get_int("st_samba_mode");
+	const char *swap_file = nvram_safe_get("apps_swap_file");
 #if defined(RTCONFIG_SAMBA36X)
 	spnego = 1;
 #endif
@@ -248,6 +249,13 @@ int main(int argc, char *argv[])
 	unlink(SAMBA_LOG);
 
 	fprintf(fp, "[global]\n");
+	fprintf(fp, "veto files = /.__*.txt*/asusware*/asus_lighttpdpasswd/.swap/.asus-swap/");
+	if (*swap_file && strcmp(swap_file, ".") && strcmp(swap_file, "..") &&
+	    strspn(swap_file, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(swap_file))
+		fprintf(fp, "%s/", swap_file);
+	fprintf(fp, "\n");
+	fprintf(fp, "delete veto files = no\n");
+	fprintf(fp, "follow symlinks = no\n");
 
 	strlcpy(p_computer_name, nvram_safe_get("computer_name"), sizeof(p_computer_name));
 	if (*p_computer_name == '\0' || !is_valid_netbios_name(p_computer_name)) {
@@ -524,10 +532,6 @@ int main(int argc, char *argv[])
 
 				fprintf(fp, "[%s]\n", mount_folder);
 				fprintf(fp, "comment = %s's %s\n", follow_disk->tag, mount_folder);
-#ifdef RTCONFIG_USB_CDROM
-				if(!is_cdrom_name(follow_partition->device))
-#endif
-				fprintf(fp, "veto files = /.__*.txt*/asusware*/asus_lighttpdpasswd/\n");
 				fprintf(fp, "path = %s\n", follow_partition->mount_point);
 				fprintf(fp, "writeable = %s\n", strcmp(follow_partition->permission, "rw") == 0 ? "yes" : "no");
 				fprintf(fp, "dos filetimes = yes\n");
@@ -578,6 +582,10 @@ int main(int argc, char *argv[])
 					}
 
 					for(n = 0; n < sh_num; ++n){
+						if (!smb_share_path_is_safe(follow_partition->mount_point, folder_list[n])) {
+							usb_dbg("Skip folder outside its mount point.\n");
+							continue;
+						}
 						samba_right = get_permission(NULL, follow_partition->mount_point, folder_list[n], "cifs", 0);
 						if(samba_right < 0 || samba_right > 3)
 							samba_right = DEFAULT_SAMBA_RIGHT;
@@ -637,6 +645,10 @@ int main(int argc, char *argv[])
 				for(n = -1; n < sh_num; ++n){
 					int i, first;
 
+					if(n >= 0 && !smb_share_path_is_safe(follow_partition->mount_point, folder_list[n])){
+						usb_dbg("Skip folder outside its mount point.\n");
+						continue;
+					}
 					if(n == -1){
 						fprintf(fp, "[%s]\n", mount_folder);
 						fprintf(fp, "comment = %s's %s\n", follow_disk->tag, mount_folder);
@@ -849,7 +861,13 @@ int main(int argc, char *argv[])
 
 				// 2. start to get every share
 				for(n = 0; n < sh_num; ++n){
-					int count = get_list_strings_count(folder_list, sh_num, folder_list[n]);
+					int count;
+
+					if (!smb_share_path_is_safe(follow_partition->mount_point, folder_list[n])) {
+						usb_dbg("Skip folder outside its mount point.\n");
+						continue;
+					}
+					count = get_list_strings_count(folder_list, sh_num, folder_list[n]);
 					if ((!strcmp(nvram_safe_get("smbd_simpler_naming"), "1")) && (count <= 1))
 						fprintf(fp, "[%s]\n", folder_list[n]);
 					else

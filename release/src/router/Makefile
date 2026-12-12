@@ -638,6 +638,11 @@ ifeq ($(RTCONFIG_DEBUG),y)
 export CFLAGS += -g
 endif
 
+export NETWORK_DAEMON_HARDEN_CFLAGS := -fstack-protector -Wformat -Wformat-security
+export STACK_PROTECTOR_ALL_CFLAGS := -fstack-protector-all
+export NETWORK_DAEMON_HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+export NETWORK_DAEMON_HARDEN_LD_FLAGS := -z relro -z now
+
 ifeq ($(strip $(BRCM_USER_SSP)),y)
 export CFLAGS += $(SSP_MIN_COMPILER_OPTS)
 export EXTRA_LDFLAGS += $(SSP_LIBS)
@@ -2329,7 +2334,7 @@ endif
 # !!TB - moved to run after libfoo.pl - to make sure shared libs include all symbols needed by extras
 # separated/copied extra stuff
 	@rm -rf $(PLATFORMDIR)/extras
-	@mkdir $(PLATFORMDIR)/extras
+	@mkdir -p $(PLATFORMDIR)/extras
 	@mv $(TARGETDIR)/lib/modules/*/kernel/net/ipv4/ip_gre.*o $(PLATFORMDIR)/extras/ || true
 
 	$(if $(RTCONFIG_OPENVPN),@cp -f,$(if $(RTCONFIG_USB_MODEM),@cp -f,@mv)) $(TARGETDIR)/lib/modules/*/kernel/drivers/net/tun.*o $(PLATFORMDIR)/extras/ || true
@@ -2545,7 +2550,7 @@ endif
 	install -D rom_lantiq/opt/lantiq/usr/lib/libhelper.so $(TARGETDIR)/usr/lib/
 	install -D rom_lantiq/opt/lantiq/lib/libfapiwave.so $(TARGETDIR)/usr/lib/
 	install -D rom_lantiq/etc/rc.d/wlan_discover $(TARGETDIR)/sbin/wlan_discover
-	mkdir $(TARGETDIR)/rom/etc/; cp -Rf rom_lantiq/etc/udev $(TARGETDIR)/rom/etc/
+	mkdir -p $(TARGETDIR)/rom/etc/; cp -Rf rom_lantiq/etc/udev $(TARGETDIR)/rom/etc/
 endif
 ifeq ($(RTCONFIG_ALPINE),y)
 	install -D qsr10g_image/qsr10g-pcie.ko $(TARGETDIR)/lib/firmware/qsr10g-pcie.ko
@@ -2798,10 +2803,10 @@ endef
 else
 define makeBusybox
 	@$(MAKE) -C $(BUSYBOX_DIR) $(1) $(PARALLEL_BUILD) \
-		EXTRA_CFLAGS="-fPIC $(EXTRACFLAGS) -I$(STAGEDIR)/usr/include -idirafter $(KDIR)/include \
+		EXTRA_CFLAGS="-fPIC $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -I$(STAGEDIR)/usr/include -idirafter $(KDIR)/include \
 			$(if $(RTCONFIG_PROTECTION_SERVER),-DSECURITY_NOTIFY,) \
 			$(if $(RTCONFIG_BWDPI),-DBWDPI_LOGWAR,)" \
-		EXTRA_LDFLAGS="-L$(STAGEDIR)/usr/lib" \
+		EXTRA_LDFLAGS="-L$(STAGEDIR)/usr/lib $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 		EXTRA_LDLIBS="$(if $(RTCONFIG_PROTECTION_SERVER),ptcsrv,)"
 endef
 endif
@@ -3119,6 +3124,7 @@ openssl-1.1/Makefile:
 	$(if $(filter y,$(RTCONFIG_SFP) $(RTCONFIG_4M_SFP) $(RTCONFIG_8M_SFP)),-Os,-O2) \
 	$(if $(RTCONFIG_DEBUG),-g) \
 	-ffunction-sections -fdata-sections -Wl,--gc-sections \
+	$(NETWORK_DAEMON_HARDEN_CFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) \
 	shared $(OPENSSL_CIPHERS) no-err no-async --api=1.0.0 \
 	no-aria no-sm2 no-sm3 no-sm4 \
 	--with-rand-seed=devrandom \
@@ -3457,8 +3463,8 @@ dnsmasq:  $(if $(RTCONFIG_DNSSEC_OPENSSL),openssl,) $(if $(RTCONFIG_DNSSEC_NETTL
 		$(if $(RTCONFIG_USB_EXTRAS),,-DNO_TFTP) \
 		$(if $(RTCONFIG_DNSSEC_OPENSSL),-I$(TOP)/openssl/include -DHAVE_DNSSEC,) \
 		$(if $(RTCONFIG_DNSSEC_NETTLE),-I$(TOP)/nettle/include -I$(TOP)/gmp -DHAVE_DNSSEC -DHAVE_DNSSEC_STATIC -DNO_GOST,)" \
-	CFLAGS="-Os -ffunction-sections -fdata-sections $(EXTRACFLAGS) -std=gnu99" \
-	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections $(EXTRALDFLAGS) \
+	CFLAGS="-Os -ffunction-sections -fdata-sections $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -std=gnu99" \
+	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections $(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) \
 		$(if $(RTCONFIG_DNSSEC_OPENSSL),-pthread -L$(TOP)/openssl,) \
 		$(if $(RTCONFIG_DNSSEC_NETTLE),-L$(TOP)/nettle/lib -L$(TOP)/gmp/.libs,)" \
 	$(if $(RTCONFIG_DNSSEC_OPENSSL),PKG_CONFIG_PATH="$(TOP)/openssl" CRYPTO=openssl,) \
@@ -3765,9 +3771,9 @@ miniupnpd: $(IPTABLES) e2fsprogs miniupnpd/config.h
 	PKG_CONFIG=false ARCH=$(PLATFORM) \
 	$(MAKE) -C $@ -f Makefile $(PARALLEL_BUILD) \
 	    IPTABLESPATH=$(TOP)/$(IPTABLES) \
-	    EXTRACFLAGS="-Os $(EXTRACFLAGS) -idirafter$(KERNEL_HEADER_DIR) $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)), -I$(TOP)/shared) -ffunction-sections -fdata-sections -I$(TOP)/e2fsprogs/lib" \
-	    LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(IPTC_LIBDIR) -L$(TOP)/e2fsprogs/lib" \
-		LDLIBS="-Wl,--as-needed $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)),-L$(TOP)/shared -lshared -L$(TOP_PLATFORM)/nvram$(BCMEX)$(EX7) -lnvram $(if $(BCM_502L07P2),-L$(TOP_PLATFORM)/ethctl_lib -lethctl)) -luuid -lrt $(IPTC_LIBS) $(if $(RTCONFIG_HND_ROUTER),-L$(TOP_PLATFORM)/wlcsm$(EXHND) -lwlcsm)"
+	    EXTRACFLAGS="-Os $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -idirafter$(KERNEL_HEADER_DIR) $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)), -I$(TOP)/shared) -ffunction-sections -fdata-sections -I$(TOP)/e2fsprogs/lib -I$(STAGEDIR)/usr/include" \
+	    LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(TOP)/libcap-ng/src/.libs -L$(IPTC_LIBDIR) -L$(TOP)/e2fsprogs/lib -L$(STAGEDIR)/usr/lib" \
+		LDLIBS="-Wl,--as-needed $(if $(or $(RTCONFIG_AURASYNC), $(RTCONFIG_GEFORCENOW)),-L$(TOP)/shared -lshared -L$(TOP_PLATFORM)/nvram$(BCMEX)$(EX7) -lnvram $(if $(BCM_502L07P2),-L$(TOP_PLATFORM)/ethctl_lib -lethctl)) -luuid -lrt -lcap-ng $(IPTC_LIBS) $(if $(RTCONFIG_HND_ROUTER),-L$(TOP_PLATFORM)/wlcsm$(EXHND) -lwlcsm)"
 
 miniupnpd-clean:
 	-@$(MAKE) -C miniupnpd -f Makefile clean
@@ -3779,7 +3785,7 @@ miniupnpd_1.4: $(IPTABLES) shared/version.h
 	$(MAKE) -C $@ -f Makefile.asus \
 		IPTABLESPATH=$(TOP)/$(IPTABLES) \
 		EXTRACFLAGS="-Os $(EXTRACFLAGS) -ffunction-sections -fdata-sections" \
-		LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(IPTC_LIBDIR)" \
+		LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -L$(TOP)/libcap-ng/src/.libs -L$(IPTC_LIBDIR)" \
 		LDLIBS="-Wl,--as-needed -lrt $(IPTC_LIBS)"
 
 miniupnpd_1.4-clean:
@@ -4115,8 +4121,8 @@ util-linux-clean:
 	@rm -f util-linux/Makefile
 
 odhcp6c: odhcp6c/Makefile
-	@EXT_CFLAGS="-Os -Wall $(EXTRACFLAGS) -ffunction-sections -fdata-sections -fPIC" \
-	EXT_LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections" \
+	@EXT_CFLAGS="-Os -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections -fPIC" \
+	EXT_LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	PREFIX="/usr" \
 	$(MAKE) -C odhcp6c
 
@@ -4154,8 +4160,8 @@ endif
 endif
 
 6relayd: 6relayd/Makefile
-	@EXT_CFLAGS="-Os -Wall $(EXTRACFLAGS) -ffunction-sections -fdata-sections -fPIC" \
-	EXT_LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections" \
+	@EXT_CFLAGS="-Os -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections -fPIC" \
+	EXT_LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	PREFIX="/usr" \
 	$(MAKE) -C 6relayd
 
@@ -4363,7 +4369,8 @@ ifeq ($(HND_ROUTER),y)
 	ac_cv_pluginpath=$(TOOLCHAIN)/include
 	touch $@
 else
-	cd rp-pppoe/src && CFLAGS="-g -O2 $(EXTRACFLAGS) $(if $(RTCONFIG_MUSL_LIBC), -I$(TOP)/pppd/include) -idirafter $(KDIR)/include" \
+	cd rp-pppoe/src && CFLAGS="-g -O2 $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) $(if $(RTCONFIG_MUSL_LIBC), -I$(TOP)/pppd/include) -idirafter $(KDIR)/include" \
+	LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	$(CONFIGURE) --prefix=/usr --enable-plugin=$(TOP)/pppd \
 	ac_cv_linux_kernel_pppoe=yes rpppoe_cv_pack_bitfields=rev --disable-debugging
 	touch $@
@@ -4443,8 +4450,8 @@ pppd: $(if $(HND_ROUTER_AX_6756),openssl) pppd/stamp-h1
 	@$(SEP)
 	@$(MAKE) -C pppd MFLAGS='$(if $(RTCONFIG_IPV6),HAVE_INET6=y,) \
 	EXTRACFLAGS="$(EXTRACFLAGS) -idirafter $(KDIR)/include \
-		$(if $(RTCONFIG_DSL_BCM),-DRTCONFIG_DSL_BCM,) \
-	"'
+		$(if $(RTCONFIG_DSL_BCM),-DRTCONFIG_DSL_BCM,) $(NETWORK_DAEMON_HARDEN_CFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) \
+	" EXTRA_LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)"'
 
 pppd-clean:
 	-@$(MAKE) -C pppd clean
@@ -4513,6 +4520,74 @@ inadyn-install:
 inadyn-clean:
 	[ ! -f inadyn/Makefile ] || $(MAKE) -C inadyn distclean
 	@rm -f inadyn/Makefile
+
+frr-src-local:
+	@[ -d $(FRR_SRC_DIR) ] || (echo "Missing local FRR source tree: $(FRR_SRC_DIR)" ; false)
+
+frr/stamp-h1: ncurses-6.0 json-c readline-8.1 $(FRR_LIBYANG_DEP) libcap libcap-ng $(FRR_EXTRA_DEPS) $(FRR_SRC_DEP)
+	@echo "Setting up host library compatibility for FRR build (non-root)..."
+	@mkdir -p $(FRR_HOSTLIB_COMPAT_DIR)
+	@[ -e /usr/lib/x86_64-linux-gnu/libmpfr.so.6 ] && ln -sf /usr/lib/x86_64-linux-gnu/libmpfr.so.6 $(FRR_HOSTLIB_COMPAT_DIR)/libmpfr.so.4 || true
+	@[ -e /usr/lib/x86_64-linux-gnu/libmpc.so.3 ] && ln -sf /usr/lib/x86_64-linux-gnu/libmpc.so.3 $(FRR_HOSTLIB_COMPAT_DIR)/libmpc.so.2 || true
+	@[ -e /usr/lib/x86_64-linux-gnu/libelf.so.1 ] && ln -sf /usr/lib/x86_64-linux-gnu/libelf.so.1 $(FRR_HOSTLIB_COMPAT_DIR)/libelf.so || true
+	@rm -rf $(FRR_ACTIVE_SRC)/build && mkdir -p $(FRR_ACTIVE_SRC)/build
+	cd $(FRR_ACTIVE_SRC) && autoreconf -i -f && cd $(FRR_ACTIVE_SRC)/build && \
+	( unset AR LD NM RANLIB OBJDUMP; \
+	LD_LIBRARY_PATH="$(FRR_HOSTLIB_PATH):$$LD_LIBRARY_PATH" \
+	CC=$(CROSS_COMPILE)gcc CXX=$(CROSS_COMPILE)g++ AR=$(CROSS_COMPILE)ar AS=$(CROSS_COMPILE)as LD=$(CROSS_COMPILE)ld NM=$(CROSS_COMPILE)nm RANLIB=$(CROSS_COMPILE)ranlib STRIP=$(CROSS_COMPILE)strip \
+	HOST_CC=/usr/bin/gcc HOST_CFLAGS="-O2 -DBUILDING_CLIPPY" HOST_LDFLAGS="-L$(FRR_HOSTLIB_COMPAT_DIR)" \
+	CFLAGS="--sysroot=$(TOOL_SYSROOT) -I$(FRR_ACTIVE_SRC)/lib -I$(STAGEDIR)/usr/include $(CFLAGS) -Os -Wall $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections -fPIC -std=gnu99" \
+	 PKG_CONFIG_PATH="$(STAGEDIR)/usr/lib/pkgconfig" \
+	CPPFLAGS="-DFRR_RUNTIME_NO_SECTION_SYMS -I$(STAGEDIR)/usr/include/readline -I$(STAGEDIR)/usr/include" \
+	LDFLAGS="--sysroot=$(TOOL_SYSROOT) -L$(TOP)/ncurses-6.0/lib -L$(STAGEDIR)/usr/lib -Wl,-rpath-link,$(STAGEDIR)/usr/lib -Wl,--allow-shlib-undefined $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections -Wl,--as-needed" \
+	LIBS="-lpthread" \
+	LIBYANG_CFLAGS="-I$(STAGEDIR)/usr/include" \
+	LIBYANG_LIBS="-L$(STAGEDIR)/usr/lib -lyang" \
+	LIBREADLINE_CFLAGS="-I$(STAGEDIR)/usr/include" \
+	LIBREADLINE_LIBS="-L$(STAGEDIR)/usr/lib -lreadline -lncurses" \
+	JSON_C_CFLAGS="-I$(STAGEDIR)/usr/include/json-c" \
+	JSON_C_LIBS="-L$(STAGEDIR)/usr/lib -ljson-c" \
+	ac_cv_path_PERL=/usr/bin/perl \
+	 $(FRR_EXTRA_ENV) \
+	../configure --build=x86_64-pc-linux-gnu --host=$(FRR_TARGET_TRIPLET) \
+		--prefix=/usr \
+		--sysconfdir=/etc \
+		--enable-shared \
+		--enable-static \
+		--localstatedir=/var/run/frr/daemons \
+		--enable-user=nobody \
+		--enable-group=nobody \
+		--disable-backtrace \
+		--disable-babeld \
+		--disable-eigrpd \
+		--disable-pbrd \
+		--disable-sharpd \
+		--disable-pathd \
+		--disable-vrrpd \
+		--disable-doc \
+		--disable-ripngd \
+		--disable-rtadv \
+		--disable-pimd \
+		--disable-ripd \
+		--disable-irdp \
+		--disable-fpm \
+		--disable-snmp \
+		--disable-bgp-vnc \
+		--disable-ospfclient \
+		--disable-ospfapi \
+		--disable-ospf6d \
+		$(FRR_RPKI_CONF) \
+		$(FRR_GRPC_CONF) \
+		--disable-config-rollbacks \
+		--disable-version-build-config \
+		--disable-ldpd \
+		--disable-nhrpd \
+		--enable-silent-rules \
+		--disable-isisd \
+		--enable-shell-access \
+		--disable-clippy-only )
+	@mkdir -p $(dir $@)
+	@touch $@
 
 quagga/stamp-h1:
 	@cd quagga && \
@@ -5124,8 +5199,9 @@ rstats-install:
 dropbear/config.h.in: $(if $(RTCONFIG_PROTECTION_SERVER),protect_srv-stage,)
 
 dropbear/config.h: dropbear/config.h.in
-	cd dropbear && \
-		CPPFLAGS="-O2 -Wall $(EXTRACFLAGS) -DARGTYPE=3 -ffunction-sections -fdata-sections -I$(STAGEDIR)/usr/include \
+	cd dropbear && autoreconf -i -f && \
+		CFLAGS="-O3 -Wall $(EXTRACFLAGS) -ffunction-sections -fdata-sections -fPIC -std=gnu99" \
+		CPPFLAGS="-O2 -Wall $(EXTRACFLAGS) -DARGTYPE=3 -ffunction-sections -fdata-sections -I$(STAGEDIR)/usr/include -I$(SRCBASE)/include -I$(TOP)/shared \
 			$(if $(RTCONFIG_PROTECTION_SERVER),-DSECURITY_NOTIFY,)" \
 		LDFLAGS="-Wl,--gc-sections -L$(STAGEDIR)/usr/lib" \
 		LIBS="$(if $(RTCONFIG_PROTECTION_SERVER),-lptcsrv)" \
@@ -5387,7 +5463,7 @@ endif
 
 zlib/stamp-h1:
 	cd zlib && \
-	CC=$(CC) AR="ar rc" RANLIB=$(RANLIB) LD=$(LD) CFLAGS="-Os -Wall $(EXTRACFLAGS) -fPIC" LDSHAREDLIBC="$(EXTRALDFLAGS)" \
+	CC=$(CC) AR="ar rc" RANLIB=$(RANLIB) LD=$(LD) CFLAGS="-Os -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) $(STACK_PROTECTOR_ALL_CFLAGS) -fPIC" LDSHAREDLIBC="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	./configure --shared --prefix=/usr --libdir=/usr/lib
 	touch $@
 
@@ -5573,8 +5649,8 @@ mDNSResponder:
 	@$(MAKE) -C mDNSResponder CC=$(CC) all $(PARALLEL_BUILD)
 
 igmpproxy/Makefile:
-	cd igmpproxy && autoreconf -i -f && CFLAGS="-O2 -Wall $(EXTRACFLAGS) -ffunction-sections -fdata-sections" \
-	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections" \
+	cd igmpproxy && autoreconf -i -f && CFLAGS="-O2 -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections" \
+	LDFLAGS="-ffunction-sections -fdata-sections -Wl,--gc-sections $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	$(CONFIGURE) --prefix=/usr --disable-dependency-tracking
 
 igmpproxy: igmpproxy/Makefile
@@ -5627,8 +5703,8 @@ snooper-clean:
 
 udpxy:
 	$(MAKE) -C $@ release NO_UDPXREC=yes \
-	CDEFS="-O2 -ffunction-sections -fdata-sections $(if $(RTCONFIG_REALTEK),-fno-strict-aliasing,) $(EXTRACFLAGS)" \
-	LDFLAGS="-Wl,--gc-sections"
+	CDEFS="-O2 -ffunction-sections -fdata-sections $(if $(RTCONFIG_REALTEK),-fno-strict-aliasing,) $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="-Wl,--gc-sections $(NETWORK_DAEMON_HARDEN_LDFLAGS)"
 
 udpxy-install:
 	install -D udpxy/udpxy $(INSTALLDIR)/udpxy/usr/sbin/udpxy
@@ -6125,7 +6201,9 @@ ebtables-clean:
 
 lzo$(LZO_VER)/stamp-h1:
 	cd lzo$(LZO_VER) && \
-	CFLAGS="-O3 -Wall $(EXTRACFLAGS)" $(CONFIGURE) --enable-shared --enable-static \
+	CFLAGS="-O3 -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
+	$(CONFIGURE) --enable-shared --enable-static \
 		--prefix=/usr \
 		--bindir=/usr/sbin \
 		--libdir=/usr/lib
@@ -6144,7 +6222,7 @@ lzo$(LZO_VER)-install: lzo$(LZO_VER)
 	cd $(INSTALLDIR)/lzo$(LZO_VER)/usr/lib && ln -sf liblzo2.so.2 liblzo2.so
 
 lz4:
-	$(MAKE) -C $@ $(PARALLEL_BUILD)
+	$(MAKE) -C $@ STACK_PROTECTOR_ALL_CFLAGS="$(STACK_PROTECTOR_ALL_CFLAGS)" $(PARALLEL_BUILD)
 
 libcap-ng/configure:
 	cd libcap-ng && autoreconf -i -f ; \
@@ -6226,9 +6304,9 @@ openvpn/Makefile:
 		LZ4_LIBS="-L$(TOP)/lz4/lib -llz4" \
 		LIBCAPNG_CFLAGS="-I$(TOP)/libcap-ng/src" \
 		LIBCAPNG_LIBS="-L$(TOP)/libcap-ng/src/.libs -lcap-ng" \
-		CFLAGS="-O3 -Wall $(EXTRACFLAGS) -ffunction-sections -fdata-sections -std=gnu99 \
+		CFLAGS="-O3 -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections -std=gnu99 \
 			-DASUSWRT -I$(TOP)/libcap-ng/src" \
-		LDFLAGS="$(EXTRALDFLAGS) -ffunction-sections -fdata-sections \
+		LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections \
 			-Wl,--gc-sections \
 			-lpthread -ldl \
 			-L$(TOP)/zlib -lz" \
@@ -6253,6 +6331,53 @@ openvpn-install:
 		install -D openvpn/src/plugins/auth-pam/.libs/openvpn-plugin-auth-pam.so $(INSTALLDIR)/openvpn/usr/lib/openvpn-plugin-auth-pam.so ; \
 		$(STRIP) -s $(INSTALLDIR)/openvpn/usr/lib/openvpn-plugin-auth-pam.so ; \
 #		install -D openvpn/dh2048.pem $(INSTALLDIR)/openvpn/rom/dh2048.pem ; \
+	fi
+
+openconnect: shared openssl lz4 libxml2 openconnect/Makefile
+	@$(SEP)
+	$(MAKE) -C $@ $(PARALLEL_BUILD)
+
+openconnect/Makefile:
+	( cd openconnect ; \
+		if [ -f ./autogen.sh ]; then /bin/sh ./autogen.sh ; fi ; \
+		SSL_CFLAGS="-I$(STAGEDIR)/usr/include/openssl" \
+		SSL_LIBS="-L$(STAGEDIR)/usr/lib -lcrypto -lssl" \
+		LIBLZ4_CFLAGS="-I$(TOP)/lz4/lib" \
+		LIBLZ4_LIBS="-L$(TOP)/lz4/lib -llz4" \
+		LIBXML2_LIBS="-L$(STAGEDIR)/usr/lib -lxml2" \
+		CFLAGS="-O3 -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -ffunction-sections -fdata-sections -fPIC -std=gnu99 \
+			-DASUSWRT -I$(TOP)/openssl/include -I$(STAGEDIR)/usr/include" \
+		LDFLAGS="-L$(TOP)/openssl -L$(STAGEDIR)/usr/lib $(EXTRALDFLAGS) $(EXTRALDFLAGS2) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -ffunction-sections -fdata-sections \
+			-Wl,--gc-sections -lpthread -ldl" \
+		/bin/sh $(CONFIGURE) --prefix=/usr \
+			--disable-shared \
+			--enable-silent-rules \
+			--without-libpcsclite \
+			--without-stoken \
+			--without-libpskc \
+			--without-gssapi \
+			--without-gnutls \
+			--with-openssl \
+			--disable-maintainer-mode \
+			--disable-dsa-tests \
+			--with-vpnc-script=/etc/vpnc/vpnc-script \
+	)
+
+openconnect-clean:
+	@$(SEP)
+	[ ! -f openconnect/Makefile ] || $(MAKE) -C openconnect clean
+	@rm -f openconnect/Makefile
+
+openconnect-install:
+	if [ -f openconnect/Makefile ] ; then \
+		install -D openconnect/openconnect $(INSTALLDIR)/openconnect/usr/sbin/openconnect ; \
+		$(STRIP) -s $(INSTALLDIR)/openconnect/usr/sbin/openconnect ; \
+		chmod 0500 $(INSTALLDIR)/openconnect/usr/sbin/openconnect ; \
+		install -D openconnect/os-tcp-mtu $(INSTALLDIR)/openconnect/usr/sbin/os-tcp-mtu ; \
+		$(STRIP) -s $(INSTALLDIR)/openconnect/usr/sbin/os-tcp-mtu ; \
+		chmod 0500 $(INSTALLDIR)/openconnect/usr/sbin/os-tcp-mtu ; \
+		mkdir -p $(TARGETDIR)/rom/etc/vpnc ; \
+		cp openconnect/vpnc-script $(TARGETDIR)/rom/etc/vpnc/ ; \
 	fi
 
 sdparm-1.02: sdparm-1.02/Makefile
@@ -6474,7 +6599,8 @@ pcre-8.31-clean:
 libxml2/stamp-h1:
 	cd libxml2 && mkdir -p m4 && autoreconf -i -f && \
 	CC=$(CC) AR=$(AR) RANLIB=$(RANLIB) \
-	CFLAGS="$(if $(RTCONFIG_DEBUG),-g,-Os) -Wall $(EXTRACFLAGS)" LDFLAGS="-ldl $(EXTRALDFLAGS)" \
+	CFLAGS="$(if $(RTCONFIG_DEBUG),-g,-Os) -Wall $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="-ldl $(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	./$(CONFIGURE) --prefix=/usr --without-python --disable-dependency-tracking \
 	--without-zlib
 	touch $@
@@ -6620,9 +6746,9 @@ strongswan/Makefile: strongswan/configure
 	--with-user=admin \
 	$(if $(filter $(BRCM_CHIP),4912),--enable-kernel-pfkey,) \
 	CFLAGS="-O0 -Wall -Wno-format -Wno-format-security -Wno-pointer-sign \
-		-I$(TOP)/openssl/include -I$(STAGEDIR)/usr/include $(EXTRACFLAGS) \
+		-I$(TOP)/openssl/include -I$(STAGEDIR)/usr/include $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) \
 		$(if $(RTCONFIG_HND_ROUTER),-DHND_ROUTER,)" \
-	LDFLAGS="-L$(TOP)/openssl -L$(STAGEDIR)/usr/lib $(EXTRALDFLAGS)" \
+	LDFLAGS="-L$(TOP)/openssl -L$(STAGEDIR)/usr/lib $(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 	LIBS="-lssl -lcrypto -lpthread -ldl -lm"
 
 strongswan: openssl strongswan/Makefile
@@ -7134,8 +7260,8 @@ avahi: expat-2.0.1 libdaemon avahi/Makefile
 
 avahi/Makefile: avahi/configure
 	cd avahi && $(CONFIGURE) \
-		LDFLAGS="$(LDFLAGS) -L$(STAGEDIR)/usr/lib -ldl -lpthread $(EXTRA_LDFLAGS)" \
-		CFLAGS="-Os $(CFLAGS) -I$(STAGEDIR)/usr/include" \
+		LDFLAGS="$(LDFLAGS) -L$(STAGEDIR)/usr/lib -ldl -lpthread $(EXTRA_LDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
+		CFLAGS="-Os $(CFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS) -I$(STAGEDIR)/usr/include" \
 		--prefix=/usr --sysconfdir=/tmp localstatedir=/var --with-distro=none \
 		--disable-nls --disable-glib --disable-gobject \
 		--enable-introspection=no \
@@ -7149,7 +7275,6 @@ avahi/Makefile: avahi/configure
 		--with-xml=expat \
 		--with-avahi-user="nobody" --with-avahi-group="nobody" \
 		--disable-dependency-tracking \
-		--disable-stack-protector \
 		avahi_runtime_dir=/var/run \
 		servicedir=/tmp/avahi/services \
 		LIBDAEMON_LIBS="-L$(STAGEDIR)/usr/lib -ldaemon" \
@@ -8064,7 +8189,10 @@ nfs-utils-install:
 	$(STRIP) $(INSTALLDIR)/nfs-utils/usr/sbin/* $(INSTALLDIR)/nfs-utils/usr/lib/libnfs.so
 
 nfs-utils-1.3.4/stamp-h1:
-	cd nfs-utils-1.3.4 && CPPFLAGS="$(EXTRACFLAGS) -Os" knfsd_cv_bsd_signals=no \
+	cd nfs-utils-1.3.4 && CPPFLAGS="$(EXTRACFLAGS) -Os" \
+	CFLAGS="-Os $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
+	knfsd_cv_bsd_signals=no \
 	CC_FOR_BUILD=$(CC) $(CONFIGURE) --enable-nfsv3 --disable-nfsv4 --disable-nfsv41 \
 	--disable-ipv6 --disable-tirpc --disable-nfsdcltrack \
 	--disable-uuid --disable-gss --disable-mount --without-tcp-wrappers
@@ -8086,7 +8214,8 @@ nfs-utils-1.3.4-install:
 	$(STRIP) $(INSTALLDIR)/nfs-utils-1.3.4/usr/sbin/*
 
 portmap: portmap/Makefile
-	$(MAKE) -C $@  EXTRACFLAGS="$(EXTRACFLAGS) -Os" NO_TCP_WRAPPER=y RPCUSER=nobody
+	$(MAKE) -C $@ EXTRACFLAGS="$(EXTRACFLAGS) -Os $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="$(NETWORK_DAEMON_HARDEN_LDFLAGS)" NO_TCP_WRAPPER=y RPCUSER=nobody
 
 portmap-install:
 	install -D portmap/portmap $(INSTALLDIR)/portmap/usr/sbin/portmap
@@ -8123,7 +8252,8 @@ haveged-clean:
 
 wsdd2:
 	@$(SEP)
-	$(MAKE) CFLAGS+="-DASUSWRT -Os -std=gnu99" -C $@
+	$(MAKE) CFLAGS+="-DASUSWRT -Os -std=gnu99 $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS+="$(NETWORK_DAEMON_HARDEN_LDFLAGS)" -C $@
 
 wsdd2-install:
 	install -D wsdd2/wsdd2 $(INSTALLDIR)/wsdd2/usr/sbin/wsdd2
@@ -8438,17 +8568,25 @@ amas-utils-install:
 json-c/stamp-h1:
 ifeq ($(RTCONFIG_LANTIQ),y)
 	cd $(TOP)/json-c && \
-	$(CONFIGURE) --prefix=/usr --enable-shared --disable-static \
-	ac_cv_func_realloc_0_nonnull=yes ac_cv_func_malloc_0_nonnull=yes ac_cv_have_decl__isnan=no \
-	CFLAGS="-Os -Wno-error $(EXTRACFLAGS)" \
-	LDFLAGS="$(EXTRALDFLAGS) -Wl,--as-needed -lm"
+	cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=crosscompiled.cmake \
+		-DCMAKE_INSTALL_PREFIX:PATH=/usr \
+		-DCMAKE_BUILD_TYPE=$(if $(RTCONFIG_DEBUG),Debug,MinSizeRel) \
+		-DCMAKE_SKIP_RPATH=TRUE \
+		-DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF -DBUILD_APPS=OFF -DBUILD_TESTING=OFF \
+		-DDISABLE_EXTRA_LIBS=ON -DDISABLE_WERROR=ON \
+		-DCMAKE_C_FLAGS="$(if $(RTCONFIG_DEBUG),-g,-Os) -Wno-error $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+		-DCMAKE_EXE_LINKER_FLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -Wl,--as-needed -lm" \
+		-DCMAKE_SHARED_LINKER_FLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)"
+	ln -sfn build $(TOP)/json-c/.libs
+	ln -sfn build/json.h $(TOP)/json-c/json.h
+	ln -sfn build/json_config.h $(TOP)/json-c/json_config.h
 	touch $@
 else
 	cd $(TOP)/json-c && \
 	$(CONFIGURE) --prefix=/usr --enable-shared --disable-static \
 	ac_cv_func_realloc_0_nonnull=yes ac_cv_func_malloc_0_nonnull=yes \
-	CFLAGS="$(if $(RTCONFIG_DEBUG),-g,-Os) -Wno-error $(EXTRACFLAGS)" \
-	LDFLAGS="$(EXTRALDFLAGS) -Wl,--as-needed -lm"
+	CFLAGS="$(if $(RTCONFIG_DEBUG),-g,-Os) -Wno-error $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+	LDFLAGS="$(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS) -Wl,--as-needed -lm"
 	touch $@
 endif
 
@@ -8475,8 +8613,8 @@ ifeq ($(HND_ROUTER),y)
 	@touch $@
 else
 	cd phddns && $(CONFIGURE) --prefix="" \
-		CFLAGS="-Os -I$(SRCBASE)/include -I$(TOP)/shared $(EXTRACFLAGS)" \
-		LDFLAGS="-L$(TOP_PLATFORM)/nvram$(BCMEX)$(EX7) -L$(TOP)/shared $(if $(RTCONFIG_QTN),-L$(TOP)/libqcsapi_client) $(EXTRALDFLAGS)" \
+		CFLAGS="-Os -I$(SRCBASE)/include -I$(TOP)/shared $(EXTRACFLAGS) $(NETWORK_DAEMON_HARDEN_CFLAGS)" \
+		LDFLAGS="-L$(TOP_PLATFORM)/nvram$(BCMEX)$(EX7) -L$(TOP)/shared $(if $(RTCONFIG_QTN),-L$(TOP)/libqcsapi_client) $(EXTRALDFLAGS) $(NETWORK_DAEMON_HARDEN_LDFLAGS)" \
 		LIBS="-lnvram -lshared $(if $(RTCONFIG_QTN),-lqcsapi_client)"
 	@touch $@
 endif

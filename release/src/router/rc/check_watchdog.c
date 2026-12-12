@@ -40,15 +40,8 @@ void check_watchdog()
 	struct stat sb;
 	time_t now;
 	static unsigned long ts_check = 0;
-	char reboot[sizeof("255")];
-	char upgrade[sizeof("255")];
 
-	memset(reboot, 0, sizeof("255"));
-	memset(upgrade, 0, sizeof("255"));
-	f_read_string("/tmp/reboot", reboot, sizeof(reboot));
-	f_read_string("/tmp/upgrade", upgrade, sizeof(upgrade));
-
-	if (atoi(reboot) || atoi(upgrade))
+	if (rc_reboot_flag_is_set() || rc_upgrade_flag_is_set())
 		return;
 
 #if 0
@@ -56,7 +49,9 @@ void check_watchdog()
 		return;
 #endif
 
-	ret = stat("/tmp/watchdog_heartbeat", &sb);
+	if (!watchdog_heartbeat_dir_is_secure())
+		return;
+	ret = lstat(WATCHDOG_HEARTBEAT_FILE, &sb);
 	time(&now);
 
 	if (ts_check && ((now - ts_check) < 60))
@@ -64,7 +59,7 @@ void check_watchdog()
 	else
 		ts_check = now;
 
-	if ((ret != -1) && ((sb.st_mode & S_IFMT) == S_IFREG)) {
+	if (ret == 0 && S_ISREG(sb.st_mode) && sb.st_uid == 0 && sb.st_nlink == 1) {
 		if ((now - sb.st_ctime) > 300) {
 			logmessage("check_watchdog", "[%s] restart watchdog for no heartbeat\n", __FUNCTION__);
 			notify_rc("restart_watchdog");

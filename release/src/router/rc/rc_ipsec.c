@@ -2,12 +2,16 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <arpa/inet.h>
 #include <utils.h>
 #include <bcmnvram.h>
 #include <shutils.h>
 #include <syslog.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <network_utility.h>
 #include "rc_ipsec.h"
 
 /* for struct utsname */
@@ -20,6 +24,159 @@
 #define wan_prefix(unit, prefix)	snprintf(prefix, sizeof(prefix), "wan%d_", unit)
 
 void rc_ipsec_topology_set();
+
+static int ipsec_private_dir(const char *path)
+{
+	struct stat st;
+	int descriptor, result;
+
+	if (mkdir(path, 0700) < 0 && errno != EEXIST)
+		return -1;
+	descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (descriptor < 0)
+		return -1;
+	result = fstat(descriptor, &st);
+	if (result == 0 && st.st_uid == 0 && st.st_gid == 0)
+		result = fchmod(descriptor, 0700);
+	else
+		result = -1;
+	close(descriptor);
+	return result;
+}
+
+static int ipsec_secure_ca_files(void)
+{
+	DIR *directory;
+	struct dirent *entry;
+	struct stat st;
+	char path[512];
+	int descriptor, result = 0;
+	size_t length;
+
+	directory = opendir("/jffs/ca_files");
+	if (!directory)
+		return -1;
+	while ((entry = readdir(directory)) != NULL) {
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		if (snprintf(path, sizeof(path), "%s%s", FILE_PATH_CA_ETC,
+					 entry->d_name) >= sizeof(path)) {
+			result = -1;
+			break;
+		}
+		if (lstat(path, &st) < 0) {
+			result = -1;
+			break;
+		}
+		length = strlen(entry->d_name);
+		if (!S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_gid != 0 ||
+			st.st_nlink != 1 || (length >= 3 &&
+			!strcmp(entry->d_name + length - 3, ".sh") && (st.st_mode & 0077))) {
+			if (unlink(path) < 0) {
+				result = -1;
+				break;
+			}
+			continue;
+		}
+		descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		if (descriptor < 0) {
+			result = -1;
+			break;
+		}
+		result = fchmod(descriptor, length >= 3 &&
+				!strcmp(entry->d_name + length - 3, ".sh") ? 0700 : 0600);
+		close(descriptor);
+		if (result < 0)
+			break;
+	}
+	closedir(directory);
+	return result;
+}
+
+static int ipsec_secure_dirs(void)
+{
+	struct stat st;
+
+	if (lstat("/tmp", &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+		((st.st_mode & 0022) && !(st.st_mode & S_ISVTX)))
+		return -1;
+	if (lstat("/jffs", &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+		(st.st_mode & 0022))
+		return -1;
+	if (ipsec_private_dir(FILE_PATH_IPSEC_PRIVATE_DIR) < 0 ||
+		ipsec_private_dir("/jffs/ca_files") < 0)
+		return -1;
+	return ipsec_secure_ca_files();
+}
+
+static FILE *ipsec_script_open(const char *path, int append)
+{
+	struct stat st;
+	FILE *stream;
+	int descriptor;
+
+	if (ipsec_secure_dirs() < 0)
+		return NULL;
+	if (!append && unlink(path) < 0 && errno != ENOENT)
+		return NULL;
+	descriptor = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK |
+					  (append ? O_APPEND : O_CREAT | O_EXCL), 0700);
+	if (descriptor < 0)
+		return NULL;
+	if (fstat(descriptor, &st) < 0 || !S_ISREG(st.st_mode) ||
+		st.st_uid != 0 || st.st_gid != 0 || st.st_nlink != 1 ||
+		(st.st_mode & 0077) || fchmod(descriptor, 0700) < 0) {
+		close(descriptor);
+		return NULL;
+	}
+	stream = fdopen(descriptor, append ? "a" : "w");
+	if (!stream)
+		close(descriptor);
+	return stream;
+}
+
+static int ipsec_run_script(const char *path)
+{
+	struct stat st;
+	mode_t saved_umask;
+	int descriptor, result;
+	char *arguments[] = { "/bin/sh", (char *)path, NULL };
+
+	if (ipsec_secure_dirs() < 0)
+		return -1;
+	descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (descriptor < 0)
+		return -1;
+	result = fstat(descriptor, &st);
+	close(descriptor);
+	if (result < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+		st.st_gid != 0 || st.st_nlink != 1 || (st.st_mode & 0077)) {
+		logmessage("ipsec", "Refusing unsafe helper script");
+		return -1;
+	}
+	saved_umask = umask(077);
+	result = _eval(arguments, NULL, 0, NULL);
+	umask(saved_umask);
+	return result;
+}
+
+FILE *rc_ipsec_cert_open(const char *path)
+{
+	const char *name;
+	FILE *stream;
+
+	if (strncmp(path, FILE_PATH_CA_ETC, strlen(FILE_PATH_CA_ETC)))
+		return NULL;
+	name = path + strlen(FILE_PATH_CA_ETC);
+	if (!*name || !strcmp(name, ".") || !strcmp(name, "..") || strchr(name, '/'))
+		return NULL;
+	stream = ipsec_script_open(path, 0);
+	if (stream && fchmod(fileno(stream), 0600) < 0) {
+		fclose(stream);
+		return NULL;
+	}
+	return stream;
+}
 
 /*ike version : v1, v2, auto:ike*/
 char ikev[IKE_TYPE_MAX_NUM][SZ_MIN] = {
@@ -94,23 +251,102 @@ int get_active_wan_unit(void)
 /*param 1: char *p_end , IN : the src of string buf */
 /*param 2: char *p_tmp , OUT: the dest of string buf*/
 /*param 3: int *nsize_shifft , OUT: the size of shifft*/
-void ipsec_profile_str_parse(char *p_end, char *p_tmp, int *nsize_shifft)
+int ipsec_profile_str_parse(char *p_end, char *p_tmp, size_t capacity, int *nsize_shifft)
 {
-    int i = 1;
-    while(*p_end != '\0' && *p_end != '>'){
-        *p_tmp = *p_end;
-        p_tmp++;
-        p_end++;
-        i++;
-    }
-    *p_tmp = '\0';
-    *p_end = '\0';
-    *nsize_shifft = i;
-    return;
+	char *end = strchr(p_end, '>');
+	size_t length = end ? (size_t)(end - p_end) : strlen(p_end);
+
+	*nsize_shifft = 0;
+	if(length >= capacity){
+		if(capacity)
+			*p_tmp = '\0';
+		return 0;
+	}
+	memcpy(p_tmp, p_end, length);
+	p_tmp[length] = '\0';
+	*nsize_shifft = length + (end != NULL);
+	if(end)
+		*end = '\0';
+	return 1;
+}
+
+static int ipsec_ipv4_prefix_valid(const char *value);
+static int ipsec_ipv4_prefix_list_valid(const char *value);
+
+static int
+ipsec_profile_field_count_valid(const char *profile_data)
+{
+	int field_count = 1;
+
+	for(; *profile_data; profile_data++){
+		if(*profile_data == '>')
+			field_count++;
+	}
+	return field_count == 38 || field_count == 43;
 }
 
 static int ipsec_ike_type_idx_get(char *data);
 static int ipsec_esp_type_idx_get(char *data);
+static int
+ipsec_profile_valid(const char *data, int extended)
+{
+	static const size_t capacities[] = {
+		11, SZ_MIN, SZ_MIN, SZ_128BUF, SZ_MIN, SZ_128BUF, 11,
+		SZ_MIN + 1, SZ_128BUF + 1, 11, SZ_128BUF + 1, 11,
+		SZ_MIN, SZ_MIN, SZ_MIN, 11, 11, 11, 11, 11,
+		SZ_128BUF, SZ_128BUF, 11, 11, SZ_MIN + 1, SZ_MIN + 1,
+		SZ_MIN, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+		SZ_64BUF, 11, SZ_MIN, SZ_128BUF, SZ_128BUF, SZ_128BUF, SZ_128BUF
+	};
+	const char *field = data, *end, *part, *separator;
+	size_t length, capacity;
+	int index = 0, parts;
+
+	if(!data || strnlen(data, SZ_BUF) >= SZ_BUF)
+		return 0;
+	if(!extended && !ipsec_profile_field_count_valid(data))
+		return 0;
+	do {
+		end = strchr(field, '>');
+		length = end ? (size_t)(end - field) : strlen(field);
+		if(index >= (extended ? 6 : 43))
+			return 0;
+		capacity = extended ? 11 : capacities[index];
+		if(length >= capacity)
+			return 0;
+		if(!extended){
+				if((index == 8 || index == 10) &&
+					!(length == 4 && !memcmp(field, "null", 4)) &&
+					(!length || *field != '<'))
+				return 0;
+			if(index == 14 && length && !memchr(field, '/', length) &&
+			   length + sizeof(".0/24") > capacity)
+				return 0;
+			if(index == 36 && !(length == 4 && !memcmp(field, "null", 4))){
+				if(!length || *field != '<')
+					return 0;
+				part = field + 1;
+				parts = 0;
+				while(part <= field + length){
+					separator = memchr(part, '<', (size_t)(field + length - part));
+					if((size_t)((separator ? separator : field + length) - part) >= SZ_MIN)
+						return 0;
+					parts++;
+					if(!separator)
+						break;
+					part = separator + 1;
+				}
+				if(parts != 4)
+					return 0;
+			}
+		}
+		index++;
+		if(end)
+			field = end + 1;
+	} while(end);
+	return extended ? index == 6 : (index == 38 || index == 43);
+}
+
 /*param 1: char *p_end , IN : the src of string buf */
 /*param 2: int *nsize_shifft , OUT: nsize_shifft: OUTPUT*/
 int ipsec_profile_int_parse(int ike_esp_type, char *p_end, int *nsize_shifft)
@@ -118,22 +354,23 @@ int ipsec_profile_int_parse(int ike_esp_type, char *p_end, int *nsize_shifft)
     int i = 1, i_value = -1;
     char *p_head = p_end;
     if('n' == *p_head){ i_value = 0; }
-    while(*p_end++ != '>'){ i++; }
-    *(p_end - 1) = '\0';
-    *nsize_shifft = i;
+	while(*p_end && *p_end != '>'){ p_end++; }
+	i = p_end - p_head;
+	*nsize_shifft = i + (*p_end == '>');
+	*p_end = '\0';
     if(0 != i_value){
         if(FLAG_IKE_ENCRYPT == ike_esp_type){
-            i_value = ipsec_ike_type_idx_get(strndup(p_head, i));
+			i_value = ipsec_ike_type_idx_get(p_head);
         } else if(FLAG_ESP_HASH == ike_esp_type){
-            i_value = ipsec_esp_type_idx_get(strndup(p_head, i));
+			i_value = ipsec_esp_type_idx_get(p_head);
         } else if(FLAG_KEY_CHAG_VER == ike_esp_type){
             if(('a' == *p_head) && ('u' == *(p_head + 1))){
                i_value = IKE_TYPE_AUTO; 
             } else {
-               i_value = atoi(strndup(p_head, (size_t)i));
+			   i_value = atoi(p_head);
             }
         } else if(FLAG_NONE == ike_esp_type){
-            i_value = atoi(strndup(p_head, (size_t)i));
+			i_value = atoi(p_head);
         }
     }
     return i_value;
@@ -211,22 +448,22 @@ void ipsec_samba_prof_fill(char *p_data)
 	p_end += i;/*to shifft next '>'*/
     /*DNS1*/
     p_tmp = &(samba_prof.dns1[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	if(!ipsec_profile_str_parse(p_end, p_tmp, sizeof(samba_prof.dns1), &i)) return;
 //DBG(("dns1:%s\n", samba_prof.dns1));
     p_end += i;/*to shifft next '>'*/
     /*DNS2*/
     p_tmp = &(samba_prof.dns2[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	if(!ipsec_profile_str_parse(p_end, p_tmp, sizeof(samba_prof.dns2), &i)) return;
 //DBG(("dns2:%s\n", samba_prof.dns2));
     p_end += i ;/*to shifft next '>'*/
     /*NBIOS1*/
     p_tmp = &(samba_prof.nbios1[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	if(!ipsec_profile_str_parse(p_end, p_tmp, sizeof(samba_prof.nbios1), &i)) return;
 //DBG(("nbios1:%s\n", samba_prof.nbios1));
     p_end += i;/*to shifft next '>'*/
     /*NBIOS2*/
     p_tmp = &(samba_prof.nbios2[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	if(!ipsec_profile_str_parse(p_end, p_tmp, sizeof(samba_prof.nbios2), &i)) return;
 //DBG(("nbios2:%s\n", samba_prof.nbios2));
     //p_end += i;
     return;
@@ -236,6 +473,10 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
 {
     int i = 1;
     char *p_end = NULL, *p_tmp = NULL, *ptr=NULL;;
+	if(!ipsec_profile_valid(p_data, 0)){
+		memset(&prof[prof_type][prof_idx], 0, sizeof(prof[prof_type][prof_idx]));
+		return;
+	}
     p_end = p_data;
 
     /*vpn_type*/
@@ -244,23 +485,23 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i; /*to shifft next '>'*/
     /*profilename*/    
     p_tmp = &(prof[prof_type][prof_idx].profilename[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].profilename), &i);
     p_end += i ;
     /*remote_gateway_method*/
     p_tmp = &(prof[prof_type][prof_idx].remote_gateway_method[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].remote_gateway_method), &i);
     p_end += i ;
     /*remote gateway*/
     p_tmp = &(prof[prof_type][prof_idx].remote_gateway[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].remote_gateway), &i);
     p_end += i ;
     /*local public interface*/
     p_tmp = &(prof[prof_type][prof_idx].local_public_interface[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].local_public_interface), &i);
     p_end += i ;
     /*local public ip*/
     p_tmp = &(prof[prof_type][prof_idx].local_pub_ip[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].local_pub_ip), &i);
     p_end += i ;
     /*auth_method*/
     prof[prof_type][prof_idx].auth_method = (uint8_t)ipsec_profile_int_parse(FLAG_NONE,
@@ -268,13 +509,13 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i; /*to shifft next '>'*/
     /*auth method value -- psk password or private key of rsa*/
     p_tmp = &(prof[prof_type][prof_idx].auth_method_key[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].auth_method_key), &i);
     p_end += i;
 	/*p_end+1 for skipping '<'*/
-    p_end += 1;
+	if(*p_end == '<') p_end += 1;
     /*to parse local subnet e.g.192.168.2.1/24> [local_port] 0>*/
     p_tmp = &(prof[prof_type][prof_idx].local_subnet[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].local_subnet), &i);
 	 /*to replace '<' to ',' e.g. 192.168.3.1/16,192.168.2.1/24*/
 	while ((ptr=strchr(p_tmp, '<'))!=NULL) *ptr = ',';
 	
@@ -286,9 +527,9 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     /*remote subnet*/
     /*to parse remote subnet e.g. <192.168.3.1/16>3600>*/
     /*p_end+1 for skipping '<'*/
-    p_end += 1;
+	if(*p_end == '<') p_end += 1;
     p_tmp = &(prof[prof_type][prof_idx].remote_subnet[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].remote_subnet), &i);
     /*to replace '<' to ',' e.g. 192.168.3.1/16,192.168.2.1/24*/
 	while ((ptr=strchr(p_tmp, '<'))!=NULL) *ptr = ',';
     
@@ -299,19 +540,19 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i; /*to shifft next '>'*/
     /*tunnel type: transport or tunnel*/
     p_tmp = &(prof[prof_type][prof_idx].tun_type[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].tun_type), &i);
     p_end += i;
     /*virtual ip en */
     p_tmp = &(prof[prof_type][prof_idx].virtual_ip_en[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].virtual_ip_en), &i);
     p_end += i;
 	
     /*virtual ip subnet*/
     p_tmp = &(prof[prof_type][prof_idx].virtual_subnet[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].virtual_subnet), &i);
 	/* if virtual_subnet=x.x.x, convert to x.x.x.0/24 */
 	if(0 != strcmp(p_tmp, "") && 0 == strstr(p_tmp, "/"))	
-		strcat(prof[prof_type][prof_idx].virtual_subnet, ".0/24");
+		strlcat(prof[prof_type][prof_idx].virtual_subnet, ".0/24", sizeof(prof[prof_type][prof_idx].virtual_subnet));
 	
     p_end += i;
     /*accessible_networks*/
@@ -336,11 +577,11 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i; /*to shifft next '>'*/
     /*local id*/
     p_tmp = &(prof[prof_type][prof_idx].local_id[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].local_id), &i);
     p_end += i;
     /*remote_id*/
     p_tmp = &(prof[prof_type][prof_idx].remote_id[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].remote_id), &i);
     p_end += i;
     /*keylife_p1*/
     prof[prof_type][prof_idx].keylife_p1 = (uint32_t)ipsec_profile_int_parse(FLAG_NONE,
@@ -352,15 +593,15 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i;
     /*xauth_account*/
     p_tmp = &(prof[prof_type][prof_idx].xauth_account[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].xauth_account), &i);
     p_end += i;
     /*xauth_password*/
     p_tmp = &(prof[prof_type][prof_idx].xauth_password[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].xauth_password), &i);
     p_end += i;
     /*xauth_server_type,USER auth: auth2meth for IKEv2*/
     p_tmp = &(prof[prof_type][prof_idx].rightauth2_method[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].rightauth2_method), &i);
     p_end += i;
     /* leftauth_method = rightauth2_method if leftauth_method is not given */
     snprintf(prof[prof_type][prof_idx].leftauth_method, sizeof(prof[prof_type][prof_idx].leftauth_method), "%s", prof[prof_type][prof_idx].rightauth2_method);
@@ -403,7 +644,7 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
     p_end += i; /*to shifft next '>'*/
 	/*samba settings*/
 	p_tmp = &(prof[prof_type][prof_idx].samba_settings[0]);
-    ipsec_profile_str_parse(p_end, p_tmp, &i);
+	ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].samba_settings), &i);
 	while ((ptr=strchr(p_tmp, '<'))!=NULL) *ptr = '>';  /*to replace '<' to '>' e.g. >1.1.1.1>2.2.2.2>3.3.3.3>4.4.4.4*/
 
     p_end += i; /*to shifft next '>'*/
@@ -421,25 +662,39 @@ void ipsec_prof_fill(int prof_idx, char *p_data, ipsec_prof_type_t prof_type)
         p_end += i;
 
         p_tmp = &(prof[prof_type][prof_idx].leftauth_method[0]);
-        ipsec_profile_str_parse(p_end, p_tmp, &i);
+		ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].leftauth_method), &i);
         p_end += i;
 
         p_tmp = &(prof[prof_type][prof_idx].leftcert[0]);
-        ipsec_profile_str_parse(p_end, p_tmp, &i);
+		ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].leftcert), &i);
         p_end += i;
         
         p_tmp = &(prof[prof_type][prof_idx].leftsendcert[0]);
-        ipsec_profile_str_parse(p_end, p_tmp, &i);
+		ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].leftsendcert), &i);
         p_end += i;
         
         p_tmp = &(prof[prof_type][prof_idx].leftkey[0]);
-        ipsec_profile_str_parse(p_end, p_tmp, &i);
+		ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].leftkey), &i);
         p_end += i;
         
         p_tmp = &(prof[prof_type][prof_idx].eap_identity[0]);
-        ipsec_profile_str_parse(p_end, p_tmp, &i);
+		ipsec_profile_str_parse(p_end, p_tmp, sizeof(prof[prof_type][prof_idx].eap_identity), &i);
 		/*the last one doesn't need to parse ">".*/
     }
+
+	if(prof[prof_type][prof_idx].ipsec_conn_en == IPSEC_CONN_EN_UP){
+		if(prof[prof_type][prof_idx].vpn_type == VPN_TYPE_HOST_NET &&
+		   !ipsec_ipv4_prefix_valid(prof[prof_type][prof_idx].virtual_subnet)){
+			prof[prof_type][prof_idx].ipsec_conn_en = IPSEC_CONN_EN_DOWN;
+			prof[prof_type][prof_idx].profilename[0] = '\0';
+		}
+		else if((prof[prof_type][prof_idx].vpn_type == VPN_TYPE_NET_NET_PEER ||
+		         prof[prof_type][prof_idx].vpn_type == VPN_TYPE_NET_NET_CLI) &&
+		        !ipsec_ipv4_prefix_list_valid(prof[prof_type][prof_idx].local_subnet)){
+			prof[prof_type][prof_idx].ipsec_conn_en = IPSEC_CONN_EN_DOWN;
+			prof[prof_type][prof_idx].profilename[0] = '\0';
+		}
+	}
 
     /*the end of profile*/
     return;
@@ -449,6 +704,10 @@ void ipsec_prof_fill_ext(int prof_idx, char *p_data, ipsec_prof_type_t prof_type
 {
 	int i = 1;
     char *p_end = NULL;
+	if(!ipsec_profile_valid(p_data, 1)){
+		memset(&prof[prof_type][prof_idx], 0, sizeof(prof[prof_type][prof_idx]));
+		return;
+	}
     p_end = p_data;
 
     /*encryption_p1_ext*/
@@ -505,7 +764,13 @@ int pre_ipsec_prof_set()
 				sprintf(&buf_ext[0], "ipsec_profile_client_%d_ext", i);
 			}
 
+			memset(&prof[prof_count][i-1], 0, sizeof(prof[prof_count][i-1]));
 			if(strlen(nvram_safe_get(&buf[0])) > 0 && strlen(nvram_safe_get(&buf_ext[0])) > 0){
+				if(!ipsec_profile_valid(nvram_safe_get(buf), 0) ||
+				   !ipsec_profile_valid(nvram_safe_get(buf_ext), 1)){
+					logmessage("ipsec", "Ignoring malformed profile %s", buf);
+					continue;
+				}
 				strlcpy(p_tmp, nvram_safe_get(&buf[0]), sizeof(buf1));
 				strlcpy(p_tmp_ext, nvram_safe_get(&buf_ext[0]), sizeof(buf1_ext));
 				/*to avoid nvram that it has not been inited ready*/
@@ -535,7 +800,7 @@ int pre_ipsec_samba_prof_set()
 	for(i = 0; i < MAX_PROF_NUM; i++){
 		if((0 != strcmp(prof[PROF_SVR][i].samba_settings, "null")) && IPSEC_CONN_EN_UP == prof[PROF_SVR][i].ipsec_conn_en
 			&& VPN_TYPE_HOST_NET == prof[PROF_SVR][i].vpn_type){
-				strcpy(p_tmp, prof[PROF_SVR][i].samba_settings);
+				strlcpy(p_tmp, prof[PROF_SVR][i].samba_settings, sizeof(buf));
         //DBG(("pre_ipsec_samba_prof_set#%s\n", p_tmp));
         if('\0' != *p_tmp){
             ipsec_samba_prof_fill(p_tmp);
@@ -601,7 +866,9 @@ void rc_strongswan_conf_set()
 		"	user = %s\n"
 		"	threads = %d\n"
 		"	send_vendor_id = yes\n"
-		"	max_packet = 64000\n"
+		"	ikesa_limit = 1024\n"
+		"	init_limit_half_open = 1000\n"
+		"	ikesa_table_size = 256\n"
 		"	interfaces_ignore = %s\n"
 		"	starter { load_warning = no }\n"
 		"	load_modular = yes\n"
@@ -660,19 +927,15 @@ void rc_ipsec_ca2ipsecd_cp(FILE *fp, uint32_t idx)
 void rc_ipsec_pki_gen_exec(uint32_t idx)
 {
     FILE *fp = NULL;
-	char *argv[3];
-	argv[0] = "/bin/sh";
-	argv[1] = FILE_PATH_CA_GEN_SH"&";
-	argv[2] = NULL;
 
-    fp = fopen(FILE_PATH_CA_GEN_SH, "a+w");
+	fp = ipsec_script_open(FILE_PATH_CA_GEN_SH, 1);
 
     if(NULL != fp){
         rc_ipsec_ca2ipsecd_cp(fp, idx);
         fclose(fp);
         DBG(("to run %s in the background!\n", FILE_PATH_CA_GEN_SH));
         //system("."FILE_PATH_CA_GEN_SH"&");
-        _eval(argv, NULL, 0, NULL);
+		ipsec_run_script(FILE_PATH_CA_GEN_SH);
     }
     return;
 }
@@ -765,13 +1028,10 @@ int rc_ipsec_ca_fileidx_check()
     char awk_cmd[SZ_BUF], str_buf[SZ_MIN];
     FILE *fp = NULL;
     uint32_t file_idx_32bits = 0, i_tmp = 0;
-	char *argv[3];
-	
-	argv[0] = "/bin/sh";
-	argv[1] = FILE_PATH_CA_CHECK_SH;
-	argv[2] = NULL;
     
-    fp = fopen(FILE_PATH_CA_CHECK_SH, "w");
+	fp = ipsec_script_open(FILE_PATH_CA_CHECK_SH, 0);
+	if (!fp)
+		return file_idx_32bits;
     
     sprintf(awk_cmd, "awk '{for ( x = 0; x < %d; x++ )"
                      "{ if($1 == x\"_cliKey.pem\")"
@@ -782,9 +1042,9 @@ int rc_ipsec_ca_fileidx_check()
     if(NULL != fp){
         fclose(fp);
     }
-	chmod(FILE_PATH_CA_CHECK_SH, 0777);
     //system("."FILE_PATH_CA_CHECK_SH);
-    _eval(argv, NULL, 0, NULL);
+	if (ipsec_run_script(FILE_PATH_CA_CHECK_SH) != 0)
+		return file_idx_32bits;
 	
     fp = fopen(FILE_PATH_CA_TEMP, "r");
     if(NULL == fp){
@@ -878,9 +1138,11 @@ int rc_ipsec_ca_gen()
     FILE *fp = NULL;
     int file_idx = 0;
 
-    fp = fopen(FILE_PATH_CA_GEN_SH,"w");
+	fp = ipsec_script_open(FILE_PATH_CA_GEN_SH, 0);
+	if (!fp)
+		return -1;
     file_idx = rc_ipsec_ca_txt_parse();
-    fprintf(fp,"#%s\npki --gen --outform pem > "FILE_PATH_CA_ETC"%d_ca.pem \n"
+	fprintf(fp,"#%s\numask 077\npki --gen --outform pem > "FILE_PATH_CA_ETC"%d_ca.pem \n"
                "pki --self --in "FILE_PATH_CA_ETC"%d_ca.pem --dn \"%s\""
                " --ca --outform pem > "FILE_PATH_CA_ETC"%d_asusCert.pem\n"
                "pki --gen --outform pem > "FILE_PATH_CA_ETC"%d_svrKey.pem\n"
@@ -910,7 +1172,6 @@ int rc_ipsec_ca_gen()
     if(NULL != fp){
         fclose(fp);
     }
-	chmod(FILE_PATH_CA_GEN_SH, 0777);
     return file_idx;
 }
 
@@ -1017,14 +1278,43 @@ void rc_ipsec_ca_export(char *verify_pwd)
     return;
 }
 
+static int ipsec_cert_hostname_valid(const char *hostname)
+{
+	size_t length = strnlen(hostname, 64), offset, label = 0;
+
+	if (length == 0 || length > 63)
+		return 0;
+	for (offset = 0; offset < length; offset++) {
+		unsigned char value = hostname[offset];
+		if (value == '.') {
+			if (label == 0 || hostname[offset - 1] == '-')
+				return 0;
+			label = 0;
+		} else {
+			if (!((value >= 'a' && value <= 'z') ||
+				  (value >= 'A' && value <= 'Z') ||
+				  (value >= '0' && value <= '9') || value == '-'))
+				return 0;
+			if (label == 0 && value == '-')
+				return 0;
+			if (++label > 63)
+				return 0;
+		}
+	}
+	return hostname[length - 1] != '-';
+}
+
 void rc_ipsec_gen_cert(int skip_checking)
 {
     FILE *fp = NULL;
     struct utsname uts;
+	struct in_addr address;
     char device_cn[64] = {0};
     char ddns_name[128] = {0}, remote_id[128] = {0}, prefix[16] = {0};
     int ca_lifetime = 2200;
 
+	if (ipsec_secure_dirs() < 0)
+		return;
     if((skip_checking == 0) && check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_CERT_PEM)&&check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_SVR_PRIVATE_KEY)&&check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_SVR_CERT_PEM)){
         DBG(("CA files are ready there.\n"));
         return;
@@ -1047,6 +1337,8 @@ void rc_ipsec_gen_cert(int skip_checking)
             snprintf(device_cn, sizeof(device_cn), "%s", nvram_safe_get("productid"));
         }
     }
+    if (!ipsec_cert_hostname_valid(device_cn))
+        strlcpy(device_cn, "ASUS", sizeof(device_cn));
 
     if(nvram_get_int("ipsec_ca_lifetime") > 0){
         ca_lifetime = nvram_get_int("ipsec_ca_lifetime");
@@ -1054,23 +1346,29 @@ void rc_ipsec_gen_cert(int skip_checking)
 
     if(nvram_match("ddns_enable_x", "1"))
     {
-        snprintf(ddns_name, sizeof(ddns_name), "%s", nvram_safe_get("ddns_hostname_x"));
+		const char *hostname = nvram_safe_get("ddns_hostname_x");
+		if (ipsec_cert_hostname_valid(hostname))
+			strlcpy(ddns_name, hostname, sizeof(ddns_name));
+		else
+			logmessage("ipsec", "Invalid DDNS hostname, using WAN IPv4 address for certificate.");
     }
 
     if(strlen(ddns_name) == 0 )
     {
         snprintf(prefix, sizeof(prefix), "wan%d_", get_active_wan_unit());
         snprintf(remote_id, sizeof(remote_id), "%s", nvram_pf_safe_get(prefix, "ipaddr"));
-        if(strlen(remote_id) == 0){
+	if(inet_pton(AF_INET, remote_id, &address) != 1){
             DBG(("[Error]wan ip is not set yet, no any CAs will be created.\n"));
             return;
         }
     }else
         strlcpy(remote_id, ddns_name, sizeof(remote_id));
 
-    fp = fopen(FILE_PATH_CA_ETC"generate.sh", "w");
+	fp = ipsec_script_open(FILE_PATH_CA_ETC"generate.sh", 0);
+	if (!fp)
+		return;
     if(NULL != fp){
-        fprintf(fp, "#!/bin/sh\n\n");
+		fprintf(fp, "#!/bin/sh\numask 077\n\n");
         fprintf(fp, "pki --gen --size 2048 --outform pem > %s%s\n"
                     "pki --self --in %s%s --dn \"C=TW,O=ASUS,CN=ASUS %s Root CA\" --ca --lifetime %d --outform pem > %s%s\n"
                     "pki --gen --size 2048 --outform pem > %s%s\n"
@@ -1084,8 +1382,8 @@ void rc_ipsec_gen_cert(int skip_checking)
                     );
         fclose(fp);
     }
-    chmod(FILE_PATH_CA_ETC"generate.sh", 0777);
-    system(FILE_PATH_CA_ETC"generate.sh");
+	ipsec_run_script(FILE_PATH_CA_ETC"generate.sh");
+    /* 0:nvram 1:openvpn 2:ipsec 3:usericon */
 	if(check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_CERT_PEM)&&check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_SVR_PRIVATE_KEY)&&check_if_file_exist(FILE_PATH_CA_ETC FILE_NAME_SVR_CERT_PEM)){
 		DBG(("CA files are generated properly.\n"));
 		logmessage("ipsec", "CA files are generated properly.\n");
@@ -1101,17 +1399,19 @@ void rc_ipsec_ca_init( )
 {
     FILE *fp = NULL;
 
-    fp = fopen(FILE_PATH_CA_ETC"ca_init.sh", "w");
+	fp = ipsec_script_open(FILE_PATH_CA_ETC"ca_init.sh", 0);
+	if (!fp)
+		return;
     if(NULL != fp){
-        fprintf(fp, "#!/bin/sh\n\n");
+		fprintf(fp, "#!/bin/sh\numask 077\n\n");
         fprintf(fp, "cp -r %sasusCert.pem /tmp/etc/ipsec.d/cacerts/\n"
                     "cp -r %ssvrCert.pem /tmp/etc/ipsec.d/certs/\n"
-                    "cp -r %ssvrKey.pem /tmp/etc/ipsec.d/private/\n",
+					"cp -r %ssvrKey.pem /tmp/etc/ipsec.d/private/\n"
+					"chmod 0600 /tmp/etc/ipsec.d/private/svrKey.pem\n",
                     FILE_PATH_CA_ETC, FILE_PATH_CA_ETC, FILE_PATH_CA_ETC);
         fclose(fp);
     }
-    chmod(FILE_PATH_CA_ETC"ca_init.sh", 0777);
-    system(FILE_PATH_CA_ETC"ca_init.sh");
+	ipsec_run_script(FILE_PATH_CA_ETC"ca_init.sh");
 }
 
 void rc_ipsec_conf_default_init()
@@ -1136,11 +1436,36 @@ void rc_ipsec_conf_default_init()
 	fclose(fp);
 }
 
+static FILE *ipsec_config_open(const char *path, int append)
+{
+	struct stat st;
+	FILE *stream;
+	int descriptor;
+
+	descriptor = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+			  (append ? O_APPEND : 0), 0600);
+	if (descriptor < 0)
+		return NULL;
+	if (fstat(descriptor, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+	    fchmod(descriptor, 0600) < 0 || fchown(descriptor, 0, 0) < 0 ||
+	    (!append && ftruncate(descriptor, 0) < 0)) {
+		close(descriptor);
+		return NULL;
+	}
+	stream = fdopen(descriptor, append ? "a" : "w");
+	if (!stream)
+		close(descriptor);
+	return stream;
+}
+
 void rc_ipsec_psk_xauth_rw_init()
 {
 	FILE *fp;
 
-	fp = fopen("/etc/ipsec.conf", "a+w");
+	if (!nvram_get_int("ipsec_server_ikev1_enable"))
+		return;
+
+	fp = ipsec_config_open("/etc/ipsec.conf", 1);
 	if (fp == NULL)
 		return;
 
@@ -1550,27 +1875,35 @@ void rc_ipsec_topology_set()
 {
     int i,prof_count = 0;
     FILE *fp = NULL;
-    char *p_tmp = NULL, buf[SZ_MIN];
+	const char *server_ike = "aes256-sha256-modp2048,aes256-sha256-modp3072,aes256-sha256-ecp256!";
+	char *p_tmp = NULL, buf[SZ_MIN];
     p_tmp = &buf[0];
 
     char *s_tmp = NULL, buf1[SZ_BUF];
     s_tmp = &buf1[0];
 
     memset(p_tmp, 0, sizeof(char) * SZ_MIN);
-    fp = fopen("/tmp/etc/ipsec.conf", "w");
-    fprintf(fp,"conn %%default\n  keyexchange=ikev1\n  authby=secret\n  ike=aes256-sha1-modp1024\n");
+	fp = ipsec_config_open("/tmp/etc/ipsec.conf", 0);
+	if (!fp) {
+		logmessage("ipsec", "Cannot safely open ipsec.conf");
+		return;
+	}
+	fprintf(fp,"conn %%default\n  keyexchange=ikev1\n  authby=secret\n  ike=%s\n", server_ike);
 
 	for(prof_count = PROF_CLI; prof_count < PROF_ALL; prof_count++){
 	    for(i = 0; i < MAX_PROF_NUM; i++){
+			if(PROF_SVR == prof_count && i == 0 &&
+			   !nvram_get_int("ipsec_server_ikev1_enable"))
+				continue;
 			if(IPSEC_CONN_EN_DOWN != prof[prof_count][i].ipsec_conn_en){
 			if(PROF_SVR == prof_count)
 	        	sprintf(&buf[0], "ipsec_profile_%d", i+1);
 			else if(PROF_CLI == prof_count)
 				sprintf(&buf[0], "ipsec_profile_client_%d", i+1);
 	        memset(s_tmp, '\0', SZ_BUF);
-	        if(NULL != nvram_safe_get(&buf[0])){
-	            strcpy(s_tmp, nvram_safe_get(&buf[0]));
-	        }
+				if(!ipsec_profile_valid(nvram_safe_get(buf), 0))
+					continue;
+				strlcpy(s_tmp, nvram_safe_get(buf), sizeof(buf1));
 	        if('\0' == *s_tmp){
 	            memset((ipsec_prof_t *)&prof[prof_count][i], 0, sizeof(ipsec_prof_t));
 	            prof[prof_count][i].ipsec_conn_en = IPSEC_CONN_EN_DEFAULT;
@@ -1620,6 +1953,10 @@ void rc_ipsec_topology_set()
 	            ipsec_conf_phase1_set(fp, i, prof_count);
 	            ipsec_conf_phase2_set(fp, i, prof_count);
         	}
+			else if(VPN_TYPE_HOST_NET == prof[prof_count][i].vpn_type) {
+				fprintf(fp,"  ike=%s\n", server_ike);
+				fprintf(fp,"  dpdtimeout=30s\n");
+			}
 			else	{
 				fprintf(fp,"  ike=%s-%s-%s\n", encryp[ENCRYPTION_TYPE_AES256], hash[HASH_TYPE_SHA1], dh_group[DH_GROUP_2]);
 				fprintf(fp,"  dpdtimeout=30s\n");	
@@ -1697,7 +2034,10 @@ void rc_ipsec_config_init(void)
 	memset((ipsec_samba_t *)&pre_samba_prof, 0, sizeof(ipsec_samba_t));
 	if(!d_exists("/etc/ipsec.d") || !d_exists("/etc/strongswan.d"))
 		system("cp -rf /usr/etc/* /tmp/etc/");
-    system("mkdir -p /jffs/ca_files");
+	if (ipsec_secure_dirs() < 0) {
+		logmessage("ipsec", "Cannot secure IPsec directories; initialization stopped");
+		return;
+	}
     /*ipsec.conf init*/    
     rc_ipsec_conf_default_init();
     rc_ipsec_psk_xauth_rw_init();
@@ -1747,14 +2087,53 @@ void get_bitmap_scan(int *cur_bitmap_en)
 }
 void run_ipsec_firewall_scripts(void)
 {
-	char *argv[3];
-	argv[0] = "/bin/sh";
-	argv[1] = FILE_PATH_IPSEC_IPTABLES_RULE;
-	argv[2] = NULL;
-
-	chmod(FILE_PATH_IPSEC_IPTABLES_RULE, 0777);
-	_eval(argv, NULL, 0, NULL);
+	ipsec_run_script(FILE_PATH_IPSEC_IPTABLES_RULE);
 	return;
+}
+
+static int
+ipsec_ipv4_prefix_valid(const char *value)
+{
+	char address[32] = {0};
+	char *prefix;
+	struct in_addr parsed_address;
+	unsigned int prefix_length = 0;
+	const unsigned char *character;
+
+	if(!value || !*value || strlen(value) >= sizeof(address))
+		return 0;
+	strlcpy(address, value, sizeof(address));
+	prefix = strchr(address, '/');
+	if(prefix){
+		*prefix++ = '\0';
+		if(!*prefix)
+			return 0;
+		for(character = (const unsigned char *)prefix; *character; character++){
+			if(*character < '0' || *character > '9')
+				return 0;
+			prefix_length = prefix_length * 10 + (*character - '0');
+			if(prefix_length > 32)
+				return 0;
+		}
+	}
+	return inet_pton(AF_INET, address, &parsed_address) == 1;
+}
+
+static int
+ipsec_ipv4_prefix_list_valid(const char *value)
+{
+	char subnets[SZ_128BUF] = {0};
+	char *subnet, *next;
+
+	if(!value || !*value || strlen(value) >= sizeof(subnets))
+		return 0;
+	strlcpy(subnets, value, sizeof(subnets));
+	next = subnets;
+	while((subnet = strsep(&next, ",")) != NULL){
+		if(!ipsec_ipv4_prefix_valid(subnet))
+			return 0;
+	}
+	return 1;
 }
 
 #if defined(RTCONFIG_QUICKSEC)
@@ -1892,9 +2271,9 @@ void rc_ipsec_topology_set_XML()
 				else if(PROF_CLI == prof_count)
 					sprintf(&buf[0], "ipsec_profile_client_%d", i+1);
 		        memset(s_tmp, '\0', SZ_BUF);
-		        if(NULL != nvram_safe_get(&buf[0])){
-		            strcpy(s_tmp, nvram_safe_get(&buf[0]));
-		        }
+				if(!ipsec_profile_valid(nvram_safe_get(buf), 0))
+				    continue;
+				strlcpy(s_tmp, nvram_safe_get(buf), sizeof(buf1));
 		        if('\0' == *s_tmp){
 		            memset((ipsec_prof_t *)&prof[prof_count][i], 0, sizeof(ipsec_prof_t));
 		            prof[prof_count][i].ipsec_conn_en = IPSEC_CONN_EN_DEFAULT;
@@ -1923,7 +2302,7 @@ void rc_ipsec_topology_set_XML()
 					if(0 != strcmp(prof[prof_count][i].local_subnet,lan_class))
 						strncpy(prof[prof_count][i].local_subnet, lan_class, 32);
 					fprintf(fp,"      <subnet>%s</subnet>\n", prof[prof_count][i].local_subnet);
-					strcpy(buf, prof[prof_count][i].virtual_subnet);
+					strlcpy(buf, prof[prof_count][i].virtual_subnet, sizeof(buf));
 					virtual_ip = get_virtual_ip_format(buf);
 					//DBG(("virtual_subnet=%s\n",prof[prof_count][i].virtual_subnet));
 					fprintf(fp,"      <address netmask=\"%s\">%s-%s</address>\n", virtual_ip.subnet, virtual_ip.ip_start,virtual_ip.ip_end);					
@@ -1958,19 +2337,18 @@ void rc_ipsec_topology_set_XML()
 						p_str1 = &xauth_tmp[0];
 						memset(xauth_buf, 0, sizeof(char) * SZ_MAX);
 						memset(xauth_tmp, 0, sizeof(char) * SZ_MAX);
-						strcpy(xauth_buf, nvram_safe_get(ipsec_client_list_name));
+						if(strlcpy(xauth_buf, nvram_safe_get(ipsec_client_list_name), sizeof(xauth_buf)) >= sizeof(xauth_buf))
+							continue;
 						while('\0' != *p_str){
 							if('<' == *p_str){
 								*p_str = '\n';
 							}
 							if('>' == *p_str){
-								*p_str1 = *p_str++ = '\n';
-								
-								p_str1 +=  1;
+								*p_str = '\n';
 							}
 							*p_str1++ = *p_str++;
 						}
-						p_str1 = '\0';
+						*p_str1 = '\0';
 						pch = strtok(xauth_tmp,delim);
 						while (pch != NULL)
 						{
@@ -2351,8 +2729,7 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
     uint32_t i = 0; //, cur_bitmap_en= 0;
 	int prof_count = 0;
     FILE *fp = NULL, *fp1 = NULL;
-    char interface[4];
-	char *argv[3];
+	char interface[SZ_MIN];
 	int unit = 0;
 	char word[80], *next;
 	uint32_t cur_bitmap_en_p[2]={0};
@@ -2364,11 +2741,11 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
 	int nat_t_port = nvram_get_int("ipsec_nat_t_port");
 */
 
-	argv[0] = "/bin/sh";
-	argv[1] = FILE_PATH_IPSEC_SH;
-	argv[2] = NULL;
-
-    rc_ipsec_nvram_convert_check();
+	if (ipsec_secure_dirs() < 0) {
+		logmessage("ipsec", "Cannot secure IPsec directories; configuration stopped");
+		return;
+	}
+	rc_ipsec_nvram_convert_check();
     rc_ipsec_conf_set();
     rc_ipsec_secrets_set();
     rc_ipsec_gen_cert(0);
@@ -2377,13 +2754,14 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
 #if defined(RTCONFIG_QUICKSEC)
 	rc_ipsec_topology_set_XML();
 #endif
-	if ((fp = fopen(FILE_PATH_IPSEC_SH, "w")) == NULL){
+	if ((fp = ipsec_script_open(FILE_PATH_IPSEC_SH, 0)) == NULL){
 		DBG(("OPEN %s FAIL!!\n", FILE_PATH_IPSEC_SH));
 		return;
 	}
 
-	if ((fp1 = fopen(FILE_PATH_IPSEC_IPTABLES_RULE, "w")) == NULL){
+	if ((fp1 = ipsec_script_open(FILE_PATH_IPSEC_IPTABLES_RULE, 0)) == NULL){
 		DBG(("OPEN %s FAIL!!\n", FILE_PATH_IPSEC_IPTABLES_RULE));
+		fclose(fp);
 		return;
 	}
 		
@@ -2404,7 +2782,14 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
 		nvram_set_int("ipsec_client_enable",1);
 	else
 		nvram_set_int("ipsec_client_enable",0);
-	
+        
+	unlink(FILE_PATH_IPSEC_UPDOWN);
+	if (symlink("/sbin/rc", FILE_PATH_IPSEC_UPDOWN) < 0) {
+		fclose(fp1);
+		fclose(fp);
+		return;
+	}
+    
 	if((nvram_get_int("ipsec_server_enable") == 1 || nvram_get_int("ipsec_client_enable") == 1 )
 #ifdef RTCONFIG_INSTANT_GUARD
          || nvram_get_int("ipsec_ig_enable")
@@ -2673,8 +3058,7 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
 	reinit_ecm(-1);
 #endif
 	DBG(("rc_ipsec_down_stat<<<< CLI: 0x%x, SVR: 0x%x\n", cur_bitmap_en_p[PROF_CLI],cur_bitmap_en_p[PROF_SVR]));
-	chmod(FILE_PATH_IPSEC_SH, 0777);
-	_eval(argv, NULL, 0, NULL);
+	ipsec_run_script(FILE_PATH_IPSEC_SH);
 	DBG(("rc_ipsec_down_stat<<<< CLI: 0x%x, SVR: 0x%x\n", cur_bitmap_en_p[PROF_CLI],cur_bitmap_en_p[PROF_SVR]));
 	run_ipsec_firewall_scripts();
 #ifdef RTCONFIG_UPNPC_NEW
@@ -2683,3 +3067,727 @@ void rc_ipsec_set(ipsec_conn_status_t conn_status, ipsec_prof_type_t prof_type)
     return;
 }
 
+/*******************************************************************
+* NAME: get_virtual_subnet
+* AUTHOR: Renjie Lee
+* CREATE DATE: 2021/10/14
+* DESCRIPTION: get virtual subnet from nvram_name(ipsec_profile_1 or ipsec_profile_2)
+* INPUT: nvram_name:the nvram name of ipsec profile
+*        _size:the size of 'output'
+* OUTPUT: output:output buffer
+* RETURN: subnet string, like "10.10.10" (default value)
+* NOTE:
+*******************************************************************/
+char *get_virtual_subnet(char *nvram_name, char *output, int _size)
+{
+	char ipsec_profile[1024] = {0};
+	char virtual_subnet[32] = {0};
+
+	if((nvram_name) && (nvram_safe_get(nvram_name)))
+	{
+		snprintf(ipsec_profile, sizeof(ipsec_profile), "%s", nvram_safe_get(nvram_name));
+		get_string_in_62(ipsec_profile, 14, virtual_subnet, sizeof(virtual_subnet));
+		if(strlen(virtual_subnet) == 0)
+		{
+			snprintf(virtual_subnet, sizeof(virtual_subnet), "10.10.10");
+		}
+	}
+	else
+	{
+		snprintf(virtual_subnet, sizeof(virtual_subnet), "10.10.10");
+	}
+
+	snprintf(output, _size, "%s", virtual_subnet);
+	return output;
+}
+
+#ifdef RTCONFIG_VPN_FUSION
+static int _get_vpnc_idx_by_prof_idx(int prof_idx)
+{
+	char *nv = NULL, *nvp = NULL, *b = NULL;
+	char *desc, *nv_proto, *nv_unit, *username, *passwd, *active, *vpnc_idx, *region, *conntype;
+	int ret = 0;
+
+	nv = nvp = strdup(nvram_safe_get("vpnc_clientlist"));
+	if (nv) {
+		while ((b = strsep(&nvp, "<"))) {
+			if (vstrsep(b, ">", &desc, &nv_proto, &nv_unit, &username, &passwd, &active, &vpnc_idx, &region, &conntype) < 4)
+				continue;
+			if (!nv_proto || !nv_unit || !vpnc_idx)
+				continue;
+			if (!strcmp(PROTO_IPSec, nv_proto) && atoi(nv_unit) == prof_idx) {
+				ret = atoi(vpnc_idx);
+				break;
+			}
+		}
+		free(nv);
+	}
+	return (ret);
+}
+#else
+int write_ipc_resolv_dnsmasq(FILE* fp_servers)
+{
+	char buf[64] = {0};
+	char ipsec_dns[128] = {0};
+	char *next = NULL;
+	int added = 0;
+
+	nvram_safe_get_r("ipsec_client_dns", ipsec_dns, sizeof(ipsec_dns));
+	foreach (buf, ipsec_dns, next) {
+		fprintf(fp_servers, "server=%s\n", buf);
+		added = 1;
+	}
+	return (added);
+}
+#endif
+
+static void _get_my_ip_by_subnet(const char* subnet, char *ip, size_t len, int v6);
+
+static void _ipsec_log_policy_table(const char *table, const char *tag)
+{
+	char cmd[256] = {0};
+
+	if (!table || !*table || !tag || !*tag)
+		return;
+
+	snprintf(cmd, sizeof(cmd), "ip route show table %s | logger -t %s", table, tag);
+	system(cmd);
+}
+
+static void _ipsec_lan_exclude_route_set(const char *table)
+{
+	char lan_class[32] = {0};
+	char *lan_ifname = nvram_safe_get("lan_ifname");
+	char *lan_ipaddr = nvram_safe_get("lan_ipaddr");
+
+	ip2class(lan_ipaddr, nvram_safe_get("lan_netmask"), lan_class);
+	if (*table && *lan_class && *lan_ifname && *lan_ipaddr) {
+		eval("ip", "route", "replace", "table", table, lan_class,
+		     "dev", lan_ifname, "proto", "kernel", "scope", "link", "src", lan_ipaddr);
+	}
+}
+
+static void _ipsec_lan_exclude_route_del(const char *table)
+{
+	char lan_class[32] = {0};
+	char *lan_ipaddr = nvram_safe_get("lan_ipaddr");
+
+	ip2class(lan_ipaddr, nvram_safe_get("lan_netmask"), lan_class);
+	if (*table && *lan_class)
+		eval("ip", "route", "del", "table", table, lan_class);
+}
+
+static void _ipsec_cleanup_policy_table_vif_routes(const char *table, const char *vif)
+{
+	if (!table || !*table || !vif || !*vif)
+		return;
+
+	/* Remove stale catch-all routes left by policy-routing teardown. */
+	eval("ip", "route", "del", "table", table, "default", "dev", vif);
+	eval("ip", "route", "del", "table", table, "0.0.0.0/1", "dev", vif);
+	eval("ip", "route", "del", "table", table, "128.0.0.0/1", "dev", vif);
+}
+
+/*
+ * "ip route add/del <peer> via <gw> dev <if>" collapses to operating on the
+ * *default* route when <peer> is empty, because iproute2 treats a missing
+ * prefix as "default". strongSwan can invoke the updown "down" event with an
+ * empty PLUTO_PEER, which then wipes the WAN default route (via <wan_gateway>
+ * dev <wan_if>) and kills the WAN. Only accept a concrete host address.
+ */
+static int _ipsec_valid_route_host(const char *addr)
+{
+	if (!addr || !*addr)
+		return 0;
+	if (strchr(addr, '/'))			/* a subnet, not a host */
+		return 0;
+	if (!strcmp(addr, "0.0.0.0") || !strcmp(addr, "0.0.0.0/0") ||
+	    !strcmp(addr, "default") || !strcmp(addr, "::") || !strcmp(addr, "::/0"))
+		return 0;
+	return 1;
+}
+
+static int _ipsec_valid_route_prefix(const char *prefix)
+{
+	if (!prefix || !*prefix)
+		return 0;
+	if (!strcmp(prefix, "0.0.0.0") || !strcmp(prefix, "0.0.0.0/0") ||
+	    !strcmp(prefix, "default") || !strcmp(prefix, "::") || !strcmp(prefix, "::/0"))
+		return 0;
+	return 1;
+}
+
+static void _ipsec_lan_bypass_rule_del(void)
+{
+	char lan_class[32] = {0};
+	char *lan_ipaddr = nvram_safe_get("lan_ipaddr");
+	int i;
+
+	ip2class(lan_ipaddr, nvram_safe_get("lan_netmask"), lan_class);
+	if (!*lan_class)
+		return;
+
+	/* Remove duplicates that may have been left by repeated reconnects. */
+	for (i = 0; i < 4; ++i) {
+		eval("ip", "rule", "del", "pref", "100", "to", lan_class, "lookup", "main");
+		eval("ip", "rule", "del", "pref", "101", "from", lan_class, "to", lan_class, "lookup", "main");
+	}
+}
+
+static void _ipsec_lan_bypass_rule_set(void)
+{
+	char lan_class[32] = {0};
+	char *lan_ipaddr = nvram_safe_get("lan_ipaddr");
+
+	ip2class(lan_ipaddr, nvram_safe_get("lan_netmask"), lan_class);
+	if (!*lan_class)
+		return;
+
+	_ipsec_lan_bypass_rule_del();
+	eval("ip", "rule", "add", "pref", "100", "to", lan_class, "lookup", "main");
+	eval("ip", "rule", "add", "pref", "101", "from", lan_class, "to", lan_class, "lookup", "main");
+}
+
+static void _ipsec_set_rp_filter(const char *ifname, const char *value)
+{
+	char path[128] = {0};
+
+	if (!ifname || !*ifname || !value || !*value)
+		return;
+
+	snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/rp_filter", ifname);
+	f_write_string(path, value, 0, 0);
+}
+
+static void _ipsec_tune_rpf_for_vti(const char *lan_ifname, const char *vif)
+{
+	/*
+	 * Route-based tunnels with table 220 policy-routing can fail return-path
+	 * validation for forwarded LAN flows unless rp_filter is disabled.
+	 */
+	_ipsec_set_rp_filter("all", "0");
+	_ipsec_set_rp_filter("default", "0");
+	if (lan_ifname && *lan_ifname)
+		_ipsec_set_rp_filter(lan_ifname, "0");
+	if (vif && *vif)
+		_ipsec_set_rp_filter(vif, "0");
+}
+
+static int _ipsec_get_wan_underlay(char *wan_if, char *gateway, size_t size,
+		char *wan_net)
+{
+	int wan_unit = wan_ifunit(wan_if);
+	char prefix[16];
+	struct in_addr address, mask;
+	uint32_t mask_bits;
+
+	snprintf(prefix, sizeof(prefix), "wan%d_", wan_primary_ifunit());
+	snprintf(gateway, size, "%s", nvram_pf_safe_get(prefix, "gateway"));
+	if (wan_unit < WAN_UNIT_FIRST || wan_unit >= WAN_UNIT_MAX ||
+	    wan_unit != get_wanunit_by_type(WANS_DUALWAN_IF_LAN))
+		return 0;
+	snprintf(prefix, sizeof(prefix), "wan%d_", wan_unit);
+	snprintf(gateway, size, "%s", nvram_pf_safe_get(prefix, "gateway"));
+	if (inet_pton(AF_INET, nvram_pf_safe_get(prefix, "ipaddr"), &address) != 1 ||
+	    address.s_addr == INADDR_ANY ||
+	    inet_pton(AF_INET, nvram_pf_safe_get(prefix, "netmask"), &mask) != 1)
+		return 0;
+	mask_bits = ntohl(mask.s_addr);
+	if (!mask_bits || ((~mask_bits) & ((~mask_bits) + 1)))
+		return 0;
+	ip2class(nvram_pf_safe_get(prefix, "ipaddr"), nvram_pf_safe_get(prefix, "netmask"), wan_net);
+	return 1;
+}
+
+static int _ipsec_wan_rules(const char *action, const char *pref,
+		const char *network, const char *gateway)
+{
+	struct in_addr address;
+	int ret;
+
+	ret = eval("ip", "-4", "rule", action, "pref", pref, "to", network, "lookup", "main");
+	if (inet_pton(AF_INET, gateway, &address) == 1 && address.s_addr != INADDR_ANY)
+		ret |= eval("ip", "-4", "rule", action, "pref", pref, "to", gateway, "lookup", "main");
+	return ret;
+}
+
+static void _ipsec_underlay_bypass_rules(int unit, int up, int ethernet_wan,
+		const char *gateway, const char *wan_net)
+{
+	char pref[16], path[64], temporary[68];
+	char network[32] = {0}, saved_gateway[16] = {0};
+	unsigned int refs = 0;
+	int lock, written, install;
+	FILE *fp;
+
+	if (unit < 1 || unit > MAX_PROF_NUM)
+		return;
+	lock = file_lock("ipsec-wan");
+	if (lock < 0)
+		return;
+	snprintf(pref, sizeof(pref), "%d", 130 + unit);
+	snprintf(path, sizeof(path), "/tmp/ipsec-wan-%d", unit);
+	snprintf(temporary, sizeof(temporary), "%s.new", path);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fscanf(fp, "%u %31s %15s", &refs, network, saved_gateway) != 3 ||
+		    refs > 1024 || !_ipsec_valid_route_prefix(network)) {
+			refs = 0;
+			network[0] = '\0';
+		}
+		fclose(fp);
+	}
+	if (!refs && (!up || !ethernet_wan))
+		goto done;
+	if (!up || !ethernet_wan) {
+		if (!ethernet_wan && up)
+			refs = 0;
+		else
+			--refs;
+		if (!refs) {
+			_ipsec_wan_rules("del", pref, network, saved_gateway);
+			unlink(path);
+			goto done;
+		}
+	}
+	else {
+		install = !refs || strcmp(network, wan_net) ||
+			strcmp(saved_gateway, *gateway ? gateway : "-");
+		if (refs && install)
+			_ipsec_wan_rules("del", pref, network, saved_gateway);
+		snprintf(network, sizeof(network), "%s", wan_net);
+		snprintf(saved_gateway, sizeof(saved_gateway), "%s", *gateway ? gateway : "-");
+		if (install && _ipsec_wan_rules("add", pref, network, saved_gateway))
+			goto failed;
+		++refs;
+	}
+	fp = fopen(temporary, "w");
+	if (!fp)
+		goto failed;
+	written = fprintf(fp, "%u %s %s\n", refs, network, saved_gateway);
+	if (fclose(fp) || written < 0 || rename(temporary, path))
+		goto failed;
+	goto done;
+
+failed:
+	_ipsec_wan_rules("del", pref, network, saved_gateway);
+	unlink(path);
+	unlink(temporary);
+	logmessage("ipsec_route", "cannot retain Ethernet WAN exclusions for client %d", unit);
+done:
+	file_unlock(lock);
+}
+
+static void _ipsec_updown_host_net_cli(int unit)
+{
+	char vif[IFNAMSIZ] = {0};
+	char lan_ifname[IFNAMSIZ] = {0};
+	char *verb = safe_getenv("PLUTO_VERB");
+	char *addr_peer = safe_getenv("PLUTO_PEER");
+	char *addr_me = safe_getenv("PLUTO_ME");
+	int v6 = is_valid_ip6(addr_peer);
+	char nv[16] = {0};
+	char wan_gateway[64] = {0};
+	char *wan_if = safe_getenv("PLUTO_INTERFACE");
+	char *my_ip4 = getenv("PLUTO_MY_SOURCEIP4_1");
+	char *my_ip6 = getenv("PLUTO_MY_SOURCEIP6_1");
+	char buf[128] = {0};
+	char *peer_net = safe_getenv("PLUTO_PEER_CLIENT");
+	char *my_net = safe_getenv("PLUTO_MY_CLIENT");
+	char *dns4_1 = getenv("PLUTO_DNS4_1");
+	char *dns4_2 = getenv("PLUTO_DNS4_2");
+	FILE *fp;
+#ifdef RTCONFIG_VPN_FUSION
+	int vpnc_idx = 0;
+	char table_str[8] = {0};
+#endif
+
+	snprintf(vif, sizeof(vif), "%s%d", IPSEC_CLI_IF_PREFIX, unit);
+	snprintf(lan_ifname, sizeof(lan_ifname), "%s", nvram_safe_get("lan_ifname"));
+	if (v6) {
+		snprintf(wan_gateway, sizeof(wan_gateway), "%s", ipv6_gateway_address());
+		snprintf(buf, sizeof(buf), "/proc/sys/net/ipv6/conf/%s/disable_policy", vif);
+	}
+	else {
+		snprintf(nv, sizeof(nv), "wan%d_gateway", wan_primary_ifunit());
+		snprintf(wan_gateway, sizeof(wan_gateway), "%s", nvram_safe_get(nv));
+		snprintf(buf, sizeof(buf), "/proc/sys/net/ipv4/conf/%s/disable_policy", vif);
+	}
+
+	if (strstr(verb, "up")) {
+		// tunnel interface
+		eval("ip", "link", "add", vif, "type", v6 ? "vti6":"vti"
+			, "local", addr_me, "remote", addr_peer);
+		if (my_ip4)
+			eval("ip", "addr", "add", my_ip4, "dev", vif);
+		if (my_ip6)
+			eval("ip", "addr", "add", my_ip6, "dev", vif);
+		eval("ip", "link", "set", vif, "up");
+		// disable policy
+		f_write_string(buf, "1", 0, 0);
+		// relax rp_filter for policy-routed route-based tunnel traffic
+		_ipsec_tune_rpf_for_vti(lan_ifname, vif);
+		// always keep LAN destinations local before rule 220 catch-all
+		_ipsec_lan_bypass_rule_set();
+		// nat
+		eval("iptables", "-t", "nat", "-A", "POSTROUTING", "-o", vif, "!", "-s", my_ip4, "-j", "MASQUERADE");
+		// allow LAN clients to traverse the route-based IPsec interface
+		if (*lan_ifname) {
+			eval("iptables", "-I", "FORWARD", "-i", lan_ifname, "-o", vif, "-j", "ACCEPT");
+			eval("iptables", "-I", "FORWARD", "-i", vif, "-o", lan_ifname, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT");
+		#ifdef RTCONFIG_BCMARM
+			if (nvram_match("ctf_disable", "0")) {
+				eval("iptables", "-t", "mangle", "-A", "FORWARD", "-i", lan_ifname, "-o", vif, "-j", "MARK", "--set-mark", "0x01/0x7");
+				eval("iptables", "-t", "mangle", "-A", "FORWARD", "-i", vif, "-o", lan_ifname, "-j", "MARK", "--set-mark", "0x01/0x7");
+			}
+		#endif
+		}
+		fp = ipsec_script_open(FILE_PATH_IPSEC_IPTABLES_RULE, 1);
+		if (fp) {
+			fprintf(fp, "iptables -t nat -D POSTROUTING -o %s ! -s %s -j MASQUERADE\n", vif, my_ip4);
+			fprintf(fp, "iptables -t nat -A POSTROUTING -o %s ! -s %s -j MASQUERADE\n", vif, my_ip4);
+			if (*lan_ifname) {
+				fprintf(fp, "iptables -D FORWARD -i %s -o %s -j ACCEPT\n", lan_ifname, vif);
+				fprintf(fp, "iptables -I FORWARD -i %s -o %s -j ACCEPT\n", lan_ifname, vif);
+				fprintf(fp, "iptables -D FORWARD -i %s -o %s -m state --state RELATED,ESTABLISHED -j ACCEPT\n", vif, lan_ifname);
+				fprintf(fp, "iptables -I FORWARD -i %s -o %s -m state --state RELATED,ESTABLISHED -j ACCEPT\n", vif, lan_ifname);
+			#ifdef RTCONFIG_BCMARM
+				if (nvram_match("ctf_disable", "0")) {
+					fprintf(fp, "iptables -t mangle -D FORWARD -i %s -o %s -j MARK --set-mark 0x01/0x7\n", lan_ifname, vif);
+					fprintf(fp, "iptables -t mangle -A FORWARD -i %s -o %s -j MARK --set-mark 0x01/0x7\n", lan_ifname, vif);
+					fprintf(fp, "iptables -t mangle -D FORWARD -i %s -o %s -j MARK --set-mark 0x01/0x7\n", vif, lan_ifname);
+					fprintf(fp, "iptables -t mangle -A FORWARD -i %s -o %s -j MARK --set-mark 0x01/0x7\n", vif, lan_ifname);
+				}
+			#endif
+			}
+			fclose(fp);
+		}
+#ifdef RTCONFIG_VPN_FUSION
+		vpnc_idx = _get_vpnc_idx_by_prof_idx(unit);
+		if (vpnc_idx) {
+			snprintf(table_str, sizeof(table_str), "%d", vpnc_idx);
+			{// copy from main
+				char cmd[128] = {0};
+				eval("ip", "route", "flush", "table", table_str);
+				system("ip route show table main > /tmp/route_tmp");
+				fp = fopen("/tmp/route_tmp", "r");
+				if(fp) {
+					while(fgets(buf, sizeof(buf), fp)) {
+						snprintf(cmd, sizeof(cmd), "ip route add %s table %s ", trim_r(buf), table_str);
+						//_dprintf("[%s]\n", cmd);
+						system(cmd);
+					}
+					fclose(fp);
+				}
+				unlink("/tmp/route_tmp");
+			}
+			// server route
+			if (_ipsec_valid_route_host(addr_peer)) {
+				logmessage("ipsec_route", "Adding server route: %s via %s dev %s table %s", addr_peer, wan_gateway, wan_if, table_str);
+				eval("ip", "route", "add", addr_peer, "via", wan_gateway, "dev", wan_if, "table", table_str);
+			}
+			else
+				logmessage("ipsec_route", "skip server route add: invalid peer address '%s' table %s", addr_peer, table_str);
+			
+			// Keep local traffic local and always exclude LAN subnet from tunnel routing.
+			int local_route_added = 0;
+			if (my_net && *my_net) {
+				char my_srcip[64] = {0};
+				_get_my_ip_by_subnet(my_net, my_srcip, sizeof(my_srcip), v6);
+				if (*my_srcip) {
+					logmessage("ipsec_route", "Adding local subnet route: %s src %s table %s", my_net, my_srcip, table_str);
+					eval("ip", "route", "add", my_net, "proto", "static", "src", my_srcip, "table", table_str);
+					local_route_added = 1;
+				}
+			}
+			_ipsec_lan_exclude_route_set(table_str);
+			// Fallback: add LAN route only if my_net route wasn't added
+			if (!local_route_added) {
+				char lan_class[32] = {0};
+				char *lan_ifname = nvram_safe_get("lan_ifname");
+				char *lan_ipaddr = nvram_safe_get("lan_ipaddr");
+				ip2class(lan_ipaddr, nvram_safe_get("lan_netmask"), lan_class);
+				if (*lan_class && *lan_ifname && *lan_ipaddr) {
+					logmessage("ipsec_route", "Adding LAN route (fallback): %s dev %s src %s table %s", lan_class, lan_ifname, lan_ipaddr, table_str);
+					eval("ip", "route", "add", lan_class, "dev", lan_ifname, "proto", "kernel", "scope", "link", "src", lan_ipaddr, "table", table_str);
+				}
+			}
+			
+			// server subnet
+			if (!strcmp(peer_net, "0.0.0.0/0")) {
+				eval("ip", "route", "add", "0.0.0.0/1", "dev", vif, "table", table_str);
+				eval("ip", "route", "add", "128.0.0.0/1", "dev", vif, "table", table_str);
+			}
+			else {
+				eval("ip", "route", "add", peer_net, "dev", vif, "table", table_str);
+			}
+			// vpnc dns
+			snprintf(nv, sizeof(nv), "vpnc%d_dns", vpnc_idx);
+			if (dns4_1 && dns4_2)
+				snprintf(buf, sizeof(buf), "%s %s", dns4_1, dns4_2);
+			else if (dns4_1)
+				snprintf(buf, sizeof(buf), "%s", dns4_1);
+			else
+				memset(buf, 0, sizeof(buf));
+			nvram_set(nv, buf);
+			if (dns4_1)
+				eval("ip", "route", "add", dns4_1, "dev", vif, "table", table_str);
+			if (dns4_2)
+				eval("ip", "route", "add", dns4_2, "dev", vif, "table", table_str);
+			// vpnc ifname
+			snprintf(nv, sizeof(nv), "vpnc%d_ifname", vpnc_idx);
+			nvram_set(nv, vif);
+			// vpnc ipaddr
+			snprintf(nv, sizeof(nv), "vpnc%d_ipaddr", vpnc_idx);
+			nvram_set(nv, my_ip4);
+			// vpnc up
+			vpnc_init();
+			vpnc_up(vpnc_idx, vif);
+		}
+		else {
+			cprintf("%s: wrong vpnc profile\n", __FUNCTION__);
+		}
+#else
+		// server route
+		if (_ipsec_valid_route_host(addr_peer))
+			eval("ip", "route", "add", addr_peer, "via", wan_gateway, "dev", wan_if);
+		else
+			logmessage("ipsec_route", "skip server route add: invalid peer address '%s'", addr_peer);
+		// server subnet
+		if (!strcmp(peer_net, "0.0.0.0/0")) {
+			eval("ip", "route", "add", "0.0.0.0/1", "dev", vif);
+			eval("ip", "route", "add", "128.0.0.0/1", "dev", vif);
+		}
+		else {
+			eval("ip", "route", "add", peer_net, "dev", vif);
+		}
+		// dns
+		if (dns4_1 && dns4_2)
+			snprintf(buf, sizeof(buf), "%s %s", dns4_1, dns4_2);
+		else if (dns4_1)
+			snprintf(buf, sizeof(buf), "%s", dns4_1);
+		else
+			memset(buf, 0, sizeof(buf));
+		nvram_set("ipsec_client_dns", buf);
+		update_resolvconf();
+		// Charon may install LAN subnet into ipsec interface in table 220; force LAN back to br0.
+		_ipsec_lan_exclude_route_set("220");
+		logmessage("ipsec_route", "ipsec up: policy table 220 with LAN exclusion enforced");
+		_ipsec_log_policy_table("220", "ipsec_route");
+#endif
+	}
+	else {	//down
+		eval("ip", "link", "del", vif);
+		_ipsec_lan_bypass_rule_del();
+		// nat
+		eval("iptables", "-t", "nat", "-D", "POSTROUTING", "-o", vif, "!", "-s", my_ip4, "-j", "MASQUERADE");
+		if (*lan_ifname) {
+			eval("iptables", "-D", "FORWARD", "-i", lan_ifname, "-o", vif, "-j", "ACCEPT");
+			eval("iptables", "-D", "FORWARD", "-i", vif, "-o", lan_ifname, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT");
+		#ifdef RTCONFIG_BCMARM
+			if (nvram_match("ctf_disable", "0")) {
+				eval("iptables", "-t", "mangle", "-D", "FORWARD", "-i", lan_ifname, "-o", vif, "-j", "MARK", "--set-mark", "0x01/0x7");
+				eval("iptables", "-t", "mangle", "-D", "FORWARD", "-i", vif, "-o", lan_ifname, "-j", "MARK", "--set-mark", "0x01/0x7");
+			}
+		#endif
+		}
+		eval("sed", "-i", "/MASQUERADE/d", FILE_PATH_IPSEC_IPTABLES_RULE);
+		if (*lan_ifname) {
+			snprintf(buf, sizeof(buf), "/FORWARD -i .* -o %s -j ACCEPT/d", vif);
+			eval("sed", "-i", buf, FILE_PATH_IPSEC_IPTABLES_RULE);
+			snprintf(buf, sizeof(buf), "/FORWARD -i %s -o .* -m state --state RELATED,ESTABLISHED -j ACCEPT/d", vif);
+			eval("sed", "-i", buf, FILE_PATH_IPSEC_IPTABLES_RULE);
+			snprintf(buf, sizeof(buf), "/-t mangle -.* -i %s -o %s -j MARK --set-mark 0x01\\/0x7/d", lan_ifname, vif);
+			eval("sed", "-i", buf, FILE_PATH_IPSEC_IPTABLES_RULE);
+			snprintf(buf, sizeof(buf), "/-t mangle -.* -i %s -o %s -j MARK --set-mark 0x01\\/0x7/d", vif, lan_ifname);
+			eval("sed", "-i", buf, FILE_PATH_IPSEC_IPTABLES_RULE);
+		}
+#ifdef RTCONFIG_VPN_FUSION
+		vpnc_idx = _get_vpnc_idx_by_prof_idx(unit);
+		if (vpnc_idx) {
+			snprintf(table_str, sizeof(table_str), "%d", vpnc_idx);
+			_ipsec_lan_exclude_route_del(table_str);
+			// Cleanup local subnet routes (try both since only one was added)
+			if (my_net && *my_net) {
+				logmessage("ipsec_route", "Removing local subnet route: %s table %s", my_net, table_str);
+				eval("ip", "route", "del", my_net, "table", table_str);
+			}
+			// vpnc state
+			update_vpnc_state(vpnc_idx, WAN_STATE_STOPPED, 0);
+			// vpnc down
+			vpnc_init();
+			vpnc_down(vpnc_idx, vif);
+		}
+		else {
+			cprintf("%s: wrong vpnc profile\n", __FUNCTION__);
+		}
+#else
+		// server route
+		if (_ipsec_valid_route_host(addr_peer))
+			eval("ip", "route", "del", addr_peer, "via", wan_gateway, "dev", wan_if);
+		else
+			logmessage("ipsec_route", "skip server route del: invalid peer address '%s' (would hit WAN default route)", addr_peer);
+		// dns
+		nvram_set("ipsec_client_dns", "");
+		update_resolvconf();
+		_ipsec_cleanup_policy_table_vif_routes("220", vif);
+		// Remove the LAN exclusion route from table 220.
+		_ipsec_lan_exclude_route_del("220");
+		logmessage("ipsec_route", "ipsec down: policy table 220 after LAN exclusion cleanup");
+		_ipsec_log_policy_table("220", "ipsec_route");
+#endif
+	}
+}
+
+static void _get_my_ip_by_subnet(const char* subnet, char *ip, size_t len, int v6)
+{
+	char network[64] = {0};
+	char *p;
+	char buf[512] = {0};
+	FILE* fp;
+
+	strlcpy(network, subnet, sizeof(network));
+	if ((p = strchr(network, '/')) != NULL) {
+		*p = '\0';
+	}
+
+	if (v6) {
+		snprintf(buf, sizeof(buf), "ip -6 route show table local | grep %s | awk '{print $2}' > /tmp/ipsec_my_subnet", network);
+		system(buf);
+		fp = fopen("/tmp/ipsec_my_subnet", "r");
+		if (fp) {
+			while (fgets(ip, len, fp)) {
+				trimNL(ip);
+				if (*(ip + strlen(ip) - 1) == ':')
+					continue;
+				else
+					break;
+			}
+			fclose(fp);
+		}
+	}
+	else {
+		snprintf(buf, sizeof(buf), "ip -4 route show table local | grep %s | awk '{print $10}' > /tmp/ipsec_my_subnet", network);
+		system(buf);
+		f_read_string("/tmp/ipsec_my_subnet", ip, len);
+		trimNL(ip);
+		trimWS(ip);
+	}
+}
+
+static void _ipsec_updown_net_net(int unit, int vpn_type)
+{
+	char *verb = safe_getenv("PLUTO_VERB");
+	int v6 = strstr(verb, "v6") ? 1 : 0;
+	char wan_gateway[64] = {0};
+	char wan_net[32] = {0};
+	int ethernet_wan = 0;
+	char *wan_if = safe_getenv("PLUTO_INTERFACE");
+	char *peer_net = safe_getenv("PLUTO_PEER_CLIENT");
+	char *my_net = safe_getenv("PLUTO_MY_CLIENT");
+	char my_srcip[64] = {0};
+
+	if (v6) {
+		snprintf(wan_gateway, sizeof(wan_gateway), "%s", ipv6_gateway_address());
+	}
+	else {
+		ethernet_wan = _ipsec_get_wan_underlay(wan_if, wan_gateway, sizeof(wan_gateway), wan_net);
+	}
+
+	if (strstr(verb, "up")) {
+		if (!v6 && vpn_type == VPN_TYPE_NET_NET_CLI)
+			_ipsec_underlay_bypass_rules(unit, 1, ethernet_wan, wan_gateway, wan_net);
+		_get_my_ip_by_subnet(my_net, my_srcip, sizeof(my_srcip), v6);
+		cprintf("my ip: [%s]\n", my_srcip);
+		if (_ipsec_valid_route_prefix(peer_net))
+			eval("ip", "route", "add", peer_net, "via", wan_gateway, "dev", wan_if, "proto", "static", "src", my_srcip);
+		else
+			logmessage("ipsec_route", "skip peer route add: invalid peer prefix '%s'", peer_net);
+		_ipsec_lan_exclude_route_set("220");
+		logmessage("ipsec_route", "ipsec up: policy table 220 with LAN exclusion enforced");
+		_ipsec_log_policy_table("220", "ipsec_route");
+	}
+	else { //down
+		if (!v6 && vpn_type == VPN_TYPE_NET_NET_CLI)
+			_ipsec_underlay_bypass_rules(unit, 0, ethernet_wan, wan_gateway, wan_net);
+		_ipsec_lan_exclude_route_del("220");
+		logmessage("ipsec_route", "ipsec down: policy table 220 after LAN exclusion cleanup");
+		_ipsec_log_policy_table("220", "ipsec_route");
+		if (_ipsec_valid_route_prefix(peer_net))
+			eval("ip", "route", "del", peer_net);
+		else
+			logmessage("ipsec_route", "skip peer route del: invalid peer prefix '%s' (would hit WAN default route)", peer_net);
+	}
+}
+
+int ipsec_updown_main(int argc, char *argv[])
+{
+	int unit = 0;
+	int vpn_type = 0;
+
+	if (argv[1])
+		unit = atoi(argv[1]);
+	else {
+		cprintf("Unknown vpn profile unit\n");
+		return -1;
+	}
+
+	if (argv[2])
+		vpn_type = atoi(argv[2]);
+	else {
+		cprintf("Unknown vpn type\n");
+		return -1;
+	}
+
+	if (vpn_type == VPN_TYPE_HOST_NET_CLI) {
+		_ipsec_updown_host_net_cli(unit);
+	}
+	else {
+		_ipsec_updown_net_net(unit, vpn_type);
+	}
+
+	return 0;
+}
+
+void rc_ipsec_ctrl(int prof_type, int prof_idx, int enable)
+{
+	char prof_nv[32] = {0};
+	char buf[1024] = {0};
+	char *p;
+	int cnt = 0;
+	char en = (enable) ? '1' : '0';
+	char prof_name[64] = {0}, *prof_start = NULL;
+
+	if (prof_type == PROF_CLI)
+		snprintf(prof_nv, sizeof(prof_nv), "ipsec_profile_client_%d", prof_idx);
+	else if (prof_type == PROF_SVR)
+		snprintf(prof_nv, sizeof(prof_nv), "ipsec_profile_%d", prof_idx);
+	else
+		return;
+	strlcpy(buf, nvram_safe_get(prof_nv), sizeof(buf));
+	p = buf;
+	while ((p = strchr(p+1, '>')) != NULL) {
+		cnt++;
+		if (enable == 0) {
+			if (cnt == 1) {
+				prof_start = p + 1;
+				continue;
+			}
+			else if (cnt == 2) {
+				if ((p - prof_start) < sizeof(prof_name)) {
+					strncpy(prof_name, prof_start, (size_t)(p - prof_start));
+					// cprintf("profile name: %s\n", prof_name);
+					eval("ipsec", "down", prof_name);
+				}
+			}
+		}
+		if (cnt == 37) {
+			if (*(p+1) != en) {
+				*(p+1) = en;
+				nvram_set(prof_nv, buf);
+				rc_ipsec_set(IPSEC_SET, PROF_CLI);
+				break;
+			}
+		}
+	}
+}

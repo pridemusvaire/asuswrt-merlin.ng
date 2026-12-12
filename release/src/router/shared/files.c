@@ -5,6 +5,10 @@
 
 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +26,8 @@
 #include "shared.h"
 
 unsigned int __dir_size__ = 0;
+
+static int action_lock_dir_open(void);
 
 int f_exists(const char *path)	// note: anything but a directory
 {
@@ -70,10 +76,24 @@ int d_size(const char *dirPath)
 
 int f_read_excl(const char *path, void *buffer, int max)
 {
-	int f;
+	int f, dirfd = -1;
 	int n;
 
-	if ((f = open(path, O_RDONLY)) < 0) return -1;
+	if (strcmp(path, ACTION_LOCK) == 0) {
+		struct stat st;
+
+		if ((dirfd = action_lock_dir_open()) < 0)
+			return -1;
+		f = openat(dirfd, "action", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		close(dirfd);
+		if (f < 0) return -1;
+		if (fstat(f, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1) {
+			close(f);
+			errno = EPERM;
+			return -1;
+		}
+	}
+	else if ((f = open(path, O_RDONLY)) < 0) return -1;
 	flock(f, LOCK_EX);
 	n = read(f, buffer, max);
 	flock(f, LOCK_UN);
@@ -92,32 +112,181 @@ int f_read(const char *path, void *buffer, int max)
 	return n;
 }
 
-int f_write_excl(const char *path, const void *buffer, int len, unsigned flags, unsigned cmode)
+static int action_lock_dir_open(void)
+{
+	struct stat st;
+	int fd;
+
+	if (geteuid() != 0) {
+		errno = EPERM;
+		return -1;
+	}
+	if (mkdir(ACTION_LOCK_DIR, 0700) != 0 && errno != EEXIST)
+		return -1;
+	fd = open(ACTION_LOCK_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077)) {
+		close(fd);
+		errno = EPERM;
+		return -1;
+	}
+	return fd;
+}
+
+int file_lock_init(void)
+{
+	int fd = action_lock_dir_open();
+
+	if (fd < 0)
+		return -1;
+	return close(fd);
+}
+
+static int action_file_open(int dirfd, int flags, mode_t mode)
+{
+	struct stat st;
+	int fd = openat(dirfd, "action", flags | O_NOFOLLOW | O_NONBLOCK, mode);
+
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1) {
+		close(fd);
+		errno = EPERM;
+		return -1;
+	}
+	return fd;
+}
+
+static int action_write_excl(const char *path, const void *buffer, int len, unsigned flags, unsigned cmode)
 {
 	static const char nl = '\n';
-	int f, fl;
+	int dirfd = -1, f = -1, fl = -1;
 	int r = -1;
-	mode_t m;
+	mode_t m = umask(0);
 
-	m = umask(0);
 	if (cmode == 0) cmode = 0666;
-	if ((fl = open(ACTION_LOCK_FILE, O_WRONLY|O_CREAT|O_EXCL|O_TRUNC, 0600)) >= 0) { // own the lock
-		if (( f = open(path, (flags & FW_APPEND) ? (O_WRONLY|O_CREAT|O_APPEND) : (O_WRONLY|O_CREAT|O_TRUNC), cmode)) >= 0) {
-			flock(f, LOCK_EX);
-			if ((buffer == NULL) || ((r = write(f, buffer, len)) == len)) {
-				if (flags & FW_NEWLINE) {
-					if (write(f, &nl, 1) == 1) ++r;
-				}
-			}
-			flock(f, LOCK_UN);
-			close(f);
+	if ((dirfd = action_lock_dir_open()) < 0)
+		goto done;
+	fl = openat(dirfd, "a_w_l", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fl < 0)
+		goto done;
+	{
+		struct stat st;
+		if (fstat(fl, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1) {
+			errno = EPERM;
+			goto done;
 		}
-		close(fl);
-		unlink(ACTION_LOCK_FILE);
 	}
+	if (strcmp(path, ACTION_LOCK) == 0)
+		f = action_file_open(dirfd, O_WRONLY | O_CREAT | ((flags & FW_APPEND) ? O_APPEND : 0), cmode);
+	else {
+		struct stat st;
+		f = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+			 ((flags & FW_APPEND) ? O_APPEND : 0), cmode);
+		if (f >= 0 && (fstat(f, &st) < 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != geteuid() || st.st_nlink != 1)) {
+			close(f);
+			f = -1;
+			errno = EPERM;
+		}
+	}
+	if (f < 0)
+		goto done;
+	if (!(flags & FW_APPEND) && ftruncate(f, 0) < 0)
+		goto done;
+	flock(f, LOCK_EX);
+	if ((buffer == NULL) || ((r = write(f, buffer, len)) == len)) {
+		if (flags & FW_NEWLINE) {
+			if (write(f, &nl, 1) == 1) ++r;
+		}
+	}
+	flock(f, LOCK_UN);
+
+done:
+	if (f >= 0) close(f);
+	if (fl >= 0) {
+		close(fl);
+		unlinkat(dirfd, "a_w_l", 0);
+	}
+	if (dirfd >= 0) close(dirfd);
 	umask(m);
 	return r;
 }
+
+int f_write_excl(const char *path, const void *buffer, int len, unsigned flags, unsigned cmode)
+{
+	return action_write_excl(path, buffer, len, flags, cmode);
+}
+
+#ifdef RTCONFIG_JFFS_NVRAM
+static int jffs_nvram_dir_open(void)
+{
+	struct stat st;
+	int fd;
+
+	if (geteuid() != 0 || lstat("/jffs", &st) != 0 ||
+	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022))
+		return -1;
+	if (mkdir("/jffs/nvram", 0700) != 0 && errno != EEXIST)
+		return -1;
+	fd = open("/jffs/nvram", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fchown(fd, 0, 0) != 0 || fchmod(fd, 0700) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+int jffs_nvram_secure(void)
+{
+	DIR *dir;
+	struct dirent *entry;
+	struct stat st;
+	char path[PATH_MAX];
+	int fd, ret = -1;
+
+	fd = jffs_nvram_dir_open();
+	if (fd < 0)
+		return -1;
+	close(fd);
+	dir = opendir("/jffs/nvram");
+	if (!dir)
+		return -1;
+	for (;;) {
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			ret = errno ? -1 : 0;
+			break;
+		}
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		if (snprintf(path, sizeof(path), "/jffs/nvram/%s", entry->d_name) >= sizeof(path))
+			break;
+		if (lstat(path, &st) != 0)
+			break;
+		if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+			if (unlink(path) != 0)
+				break;
+			continue;
+		}
+		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0)
+			break;
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+		    fchown(fd, 0, 0) != 0 || fchmod(fd, 0600) != 0) {
+			close(fd);
+			break;
+		}
+		close(fd);
+	}
+	closedir(dir);
+	return ret;
+}
+#endif
 
 /**
  * Write @buffer, length len, to file specified by @path.
@@ -139,10 +308,59 @@ int f_write(const char *path, const void *buffer, int len, unsigned flags, unsig
 	size_t wlen;
 	ssize_t r;
 	mode_t m;
+	int root_writer = (geteuid() == 0);
+	int pseudo_file = !strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5);
+	struct stat st;
+#ifdef RTCONFIG_JFFS_NVRAM
+	int nvram_file = !strncmp(path, "/jffs/nvram/", 12);
+
+	if (nvram_file) {
+		const char *name = path + 12;
+		if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+			return -1;
+		f = jffs_nvram_dir_open();
+		if (f < 0)
+			return -1;
+		close(f);
+		cmode = 0600;
+	}
+#endif
 
 	m = umask(0);
-	if (cmode == 0) cmode = 0666;
-	if ((f = open(path, (flags & FW_APPEND) ? (O_WRONLY|O_CREAT|O_APPEND) : (O_WRONLY|O_CREAT|O_TRUNC), cmode)) >= 0) {
+	if (cmode == 0) cmode = root_writer ? 0600 : 0666;
+	if (root_writer) cmode &= ~0022;
+#ifdef RTCONFIG_JFFS_NVRAM
+	if (nvram_file) {
+		f = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+			 ((flags & FW_APPEND) ? O_APPEND : 0), cmode);
+		if (f >= 0 && (fstat(f, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+		    fchown(f, 0, 0) != 0 || fchmod(f, 0600) != 0 ||
+		    (!(flags & FW_APPEND) && ftruncate(f, 0) != 0))) {
+			close(f);
+			f = -1;
+		}
+	} else
+#endif
+	{
+		f = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+				 ((flags & FW_APPEND) ? O_APPEND : 0), cmode);
+		/* Older firmware created files with umask 0, so a root-owned file on JFFS
+		 * can still be group/world-writable. Tighten it instead of refusing it,
+		 * or settings saved through f_write fail forever after an upgrade. */
+		if (f >= 0 && root_writer && !pseudo_file &&
+		    (fstat(f, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+		     st.st_nlink != 1 ||
+		     ((st.st_mode & 0022) && fchmod(f, st.st_mode & 07755) != 0))) {
+			close(f);
+			f = -1;
+			errno = EPERM;
+		}
+		if (f >= 0 && !(flags & FW_APPEND) && !pseudo_file && ftruncate(f, 0) != 0) {
+			close(f);
+			f = -1;
+		}
+	}
+	if (f >= 0) {
 		if ((buffer == NULL)) {
 			if (flags & FW_NEWLINE) {
 				if (write(f, &nl, 1) == 1)
@@ -315,6 +533,7 @@ int check_if_dir_writable(const char *dir)
 int _file_lock(const char *dir, const char *tag)
 {
 	struct flock lock;
+	struct stat st;
 	char path[64];
 	int lockfd;
 	pid_t pid, err;
@@ -358,8 +577,12 @@ int _file_lock(const char *dir, const char *tag)
 	}
 #endif
 
-	if ((lockfd = open(path, O_CREAT | O_RDWR, 0666)) < 0)
+	if ((lockfd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600)) < 0)
 		goto error;
+	if (fstat(lockfd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+		errno = EPERM;
+		goto close;
+	}
 
 #ifdef LET_FD_LEAK
 	pid = getpid();

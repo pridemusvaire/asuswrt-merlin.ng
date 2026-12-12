@@ -22,8 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <limits.h>
 #include <sys/stat.h>	// for mkdir()
 #include <sys/types.h>	// for mkdir()
 #include <unistd.h>	// for sleep()
@@ -34,6 +37,185 @@
 #include "usb_info.h"
 #include "disk_initial.h"
 #include "disk_share.h"
+
+
+static int folder_component_is_safe(const char *folder)
+{
+	const unsigned char *p;
+
+	if (folder == NULL || *folder == '\0' || !strcmp(folder, ".") ||
+	    !strcmp(folder, "..") || strlen(folder) > NAME_MAX)
+		return 0;
+	for (p = (const unsigned char *)folder; *p != '\0'; ++p)
+		if (*p == '/' || *p == '\\' || *p < 0x20 || *p == 0x7f)
+			return 0;
+	return 1;
+}
+
+static int mount_path_is_safe(const char *mount_path)
+{
+	char resolved[PATH_MAX], *mount_info, *follow_info, *line;
+	char source[PATH_MAX], target[PATH_MAX], filesystem[64];
+	struct stat st;
+	int safe = 0;
+
+	if (mount_path == NULL || realpath(mount_path, resolved) == NULL ||
+	    strcmp(mount_path, resolved) || strncmp(resolved, "/tmp/mnt/", 9) ||
+	    resolved[9] == '\0' || stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode))
+		return 0;
+
+	mount_info = read_whole_file("/proc/mounts");
+	if (mount_info == NULL)
+		return 0;
+	follow_info = mount_info;
+	while ((line = strsep(&follow_info, "\n")) != NULL) {
+		if (sscanf(line, "%4095s %4095s %63s", source, target, filesystem) != 3 ||
+		    strcmp(target, resolved) || strncmp(source, "/dev/", 5))
+			continue;
+		if (is_partition_name(source + 5, NULL))
+			safe = 1;
+		break;
+	}
+	free(mount_info);
+	return safe;
+}
+
+static int make_folder_path(char *path, size_t path_size,
+			    const char *mount_path, const char *folder)
+{
+	int length;
+
+	length = snprintf(path, path_size, "%s/%s", mount_path, folder);
+	return length >= 0 && (size_t)length < path_size;
+}
+#define MAX_SHARE_FOLDERS 256
+
+static int metadata_name_is_safe(const char *name)
+{
+	const unsigned char *p;
+
+	if (name == NULL || *name == '\0')
+		return 0;
+	for (p = (const unsigned char *)name; *p != '\0'; ++p)
+		if (*p < 0x20 || *p == 0x7f)
+			return 0;
+	return 1;
+}
+
+int smb_share_name_is_safe(const char *name)
+{
+	const unsigned char *p;
+
+	if (name == NULL || *name == '\0')
+		return 0;
+	if (!strcmp(name, ".") || !strcmp(name, "..") || strchr(name, '/') != NULL)
+		return 0;
+	for (p = (const unsigned char *)name; *p != '\0'; ++p)
+		if (*p < 0x20 || *p == 0x7f || strchr("/[];#=", *p) != NULL)
+			return 0;
+	return 1;
+}
+
+int smb_share_path_is_safe(const char *mount_path, const char *name)
+{
+	char share_path[PATH_MAX];
+	char canonical_mount[PATH_MAX];
+	char canonical_share[PATH_MAX];
+	struct stat st;
+	int path_len;
+	size_t mount_len, share_len;
+
+	if (mount_path == NULL || *mount_path == '\0' || !smb_share_name_is_safe(name))
+		return 0;
+	path_len = snprintf(share_path, sizeof(share_path), "%s/%s", mount_path, name);
+	if (path_len < 0 || (size_t)path_len >= sizeof(share_path))
+		return 0;
+	if (lstat(share_path, &st) != 0 || !S_ISDIR(st.st_mode))
+		return 0;
+	if (realpath(mount_path, canonical_mount) == NULL ||
+	    realpath(share_path, canonical_share) == NULL)
+		return 0;
+
+	mount_len = strlen(canonical_mount);
+	share_len = strlen(canonical_share);
+	if (mount_len == 1 && canonical_mount[0] == '/')
+		return share_len > mount_len && canonical_share[0] == '/';
+	if (share_len <= mount_len || strncmp(canonical_share, canonical_mount, mount_len) != 0)
+		return 0;
+	return canonical_share[mount_len] == '/';
+}
+
+static FILE *open_metadata_file(const char *path, const char *mode)
+{
+	char directory[PATH_MAX];
+	const char *base;
+	const char *slash;
+	int directory_fd, fd, flags, writing, truncate_file;
+	struct stat st;
+	FILE *fp;
+	size_t directory_len;
+
+	if (path == NULL || mode == NULL)
+		return NULL;
+	if (!strcmp(mode, "r")) {
+		flags = O_RDONLY;
+		writing = 0;
+		truncate_file = 0;
+	} else if (!strcmp(mode, "w")) {
+		flags = O_WRONLY;
+		writing = 1;
+		truncate_file = 1;
+	} else if (!strcmp(mode, "a+")) {
+		flags = O_RDWR | O_APPEND;
+		writing = 1;
+		truncate_file = 0;
+	} else
+		return NULL;
+
+	slash = strrchr(path, '/');
+	if (slash == NULL) {
+		strcpy(directory, ".");
+		base = path;
+	} else {
+		base = slash + 1;
+		directory_len = (size_t)(slash - path);
+		if (directory_len == 0) {
+			strcpy(directory, "/");
+		} else {
+			if (directory_len >= sizeof(directory))
+				return NULL;
+			memcpy(directory, path, directory_len);
+			directory[directory_len] = '\0';
+		}
+	}
+	if (*base == '\0' || !strcmp(base, ".") || !strcmp(base, ".."))
+		return NULL;
+
+	directory_fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (directory_fd < 0)
+		return NULL;
+
+	flags |= O_NOFOLLOW | O_NONBLOCK;
+	fd = openat(directory_fd, base, flags);
+	if (fd < 0 && writing && errno == ENOENT) {
+		fd = openat(directory_fd, base,
+			    flags | O_CREAT | O_EXCL, 0600);
+		if (fd < 0 && errno == EEXIST)
+			fd = openat(directory_fd, base, flags);
+	}
+	close(directory_fd);
+	if (fd < 0)
+		return NULL;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (truncate_file && ftruncate(fd, 0) != 0)) {
+		close(fd);
+		return NULL;
+	}
+	fp = fdopen(fd, mode);
+	if (fp == NULL)
+		close(fd);
+	return fp;
+}
 
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
 #include <PMS_DBAPIs.h>
@@ -48,6 +230,7 @@ extern void set_file_integrity(const char *const file_name){
 	unsigned long file_size;
 	char test_file[PATH_MAX], test_file_name[PATH_MAX];
 	FILE *fp;
+	struct stat st;
 	char target_dir[PATH_MAX], *ptr;
 	int len;
 	DIR *opened_dir;
@@ -61,13 +244,20 @@ extern void set_file_integrity(const char *const file_name){
 	memset(target_dir, 0, sizeof(target_dir));
 	strncpy(target_dir, file_name, len);
 
-	if((file_size = f_size(file_name)) == -1){
+	if((fp = open_metadata_file(file_name, "r")) == NULL ||
+	   fstat(fileno(fp), &st) != 0 || st.st_size < 0){
 		usb_dbg("Fail to get the size of the file.\n");
+		if (fp != NULL)
+			fclose(fp);
 		return;
 	}
+	file_size = (unsigned long)st.st_size;
+	fclose(fp);
 
-	snprintf(test_file, sizeof(test_file), "%s.%lu", file_name, file_size);
-	if((fp = fopen(test_file, "w")) != NULL)
+	if (snprintf(test_file, sizeof(test_file), "%s.%lu", file_name,
+		     file_size) >= (int)sizeof(test_file))
+		return;
+	if((fp = open_metadata_file(test_file, "w")) != NULL)
 		fclose(fp);
 
 	++ptr;
@@ -98,168 +288,64 @@ extern void set_file_integrity(const char *const file_name){
 extern int check_file_integrity(const char *const file_name){
 	unsigned long file_size;
 	char test_file[PATH_MAX];
+	FILE *fp;
+	struct stat st;
 
-	if((file_size = f_size(file_name)) == -1){
+	if((fp = open_metadata_file(file_name, "r")) == NULL ||
+	   fstat(fileno(fp), &st) != 0 || st.st_size < 0){
 		usb_dbg("Fail to get the size of the file.\n");
+		if (fp != NULL)
+			fclose(fp);
 		return 0;
 	}
+	file_size = (unsigned long)st.st_size;
+	fclose(fp);
 
-	snprintf(test_file, sizeof(test_file), "%s.%lu", file_name, file_size);
-	if(!check_if_file_exist(test_file)){
+	if (snprintf(test_file, sizeof(test_file), "%s.%lu", file_name,
+		     file_size) >= (int)sizeof(test_file))
+		return 0;
+	fp = open_metadata_file(test_file, "r");
+	if(fp == NULL){
 		usb_dbg("Fail to check the folder list.\n");
 		return 0;
 	}
+	fclose(fp);
 
 	return 1;
 }
 
 extern int get_folder_list(const char *const mount_path, int *sh_num, char ***folder_list){
-	char **tmp_folder_list, target[16];
-	int len, i;
-	char *list_file, *list_info;
-	char *follow_info, *follow_info_end, backup;
-	
-	// 1. get list file
-	len = strlen(mount_path)+strlen("/.__folder_list.txt");
-	list_file = (char *)malloc(sizeof(char)*(len+1));
-	if(list_file == NULL){
-		usb_dbg("Can't malloc \"list_file\".\n");
-		return -1;
-	}
-	snprintf(list_file, (len+1), "%s/.__folder_list.txt", mount_path);
-	list_file[len] = 0;
-	
-	// 2. check the file integrity.
-	if(!check_file_integrity(list_file)){
-		usb_dbg("Fail to check the folder list.\n");
-		if(initial_folder_list(mount_path) != 0){
-			usb_dbg("Can't initial the folder list.\n");
-			free(list_file);
-			return -1;
-		}
-	}
-	
-	// 3. read if the list file is existed
-	if(!check_if_file_exist(list_file)){
-#if 1
-		initial_folder_list(mount_path);
-#else
-		usb_dbg("No file: %s.\n", list_file);
-		free(list_file);
-		return -1;
-#endif
-	}
-	
-	list_info = read_whole_file(list_file);
-	if(list_info == NULL){
-		usb_dbg("No content in %s.\n", list_file);
-		free(list_file);
-		return -1;
-	}
-	
-	// 4. find sh_num
-	follow_info = strstr(list_info, "sh_num=");
-	if(follow_info == NULL){
-		usb_dbg("No sh_num in %s is wrong.\n", list_file);
-		free(list_file);
-		free(list_info);
-		return -1;
-	}
-	
-	follow_info += strlen("sh_num=");
-	follow_info_end = follow_info;
-	while(*follow_info_end != 0 && *follow_info_end != '\n')
-		++follow_info_end;
-	if(*follow_info_end == 0){
-		usb_dbg("The content in %s is wrong.\n", list_file);
-		free(list_file);
-		free(list_info);
-		return -1;
-	}
-	backup = *follow_info_end;
-	*follow_info_end = 0;
-	
-	*sh_num = atoi(follow_info);
-	*follow_info_end = backup;
-	
-	free(list_file);
-
-	if(*sh_num <= 0){
-		usb_dbg("There is no folder in %s.\n", mount_path);
-		free(list_info);
-		return 0;
-	}
-	
-	// 5. get folder list from the folder list file
-	tmp_folder_list = (char **)malloc(sizeof(char *)*((*sh_num)+1));
-	if(tmp_folder_list == NULL){
-		usb_dbg("Can't malloc \"tmp_folder_list\".\n");
-		free(list_info);
-		return -1;
-	}
-	
-	for(i = 0; i < *sh_num; ++i){
-		// 6. get folder name
-		snprintf(target, sizeof(target), "\nsh_name%d=", i);
-		follow_info = strstr(list_info, target);
-		if(follow_info == NULL){
-			usb_dbg("The list content in %s is wrong.\n", mount_path);
-			free(list_info);
-			free_2_dimension_list(sh_num, &tmp_folder_list);
-			return -1;
-		}
-		
-		follow_info += strlen(target);
-		follow_info_end = follow_info;
-		while(*follow_info_end != 0 && *follow_info_end != '\n')
-			++follow_info_end;
-		if(*follow_info_end == 0){
-			usb_dbg("The list content in %s is wrong.\n", mount_path);
-			free(list_info);
-			free_2_dimension_list(sh_num, &tmp_folder_list);
-			return -1;
-		}
-		backup = *follow_info_end;
-		*follow_info_end = 0;
-		
-		len = strlen(follow_info);
-		tmp_folder_list[i] = (char *)malloc(sizeof(char)*(len+1));
-		if(tmp_folder_list == NULL){
-			usb_dbg("Can't malloc \"tmp_folder_list\".\n");
-			*follow_info_end = backup;
-			free(list_info);
-			free_2_dimension_list(sh_num, &tmp_folder_list);
-			return -1;
-		}
-		strcpy(tmp_folder_list[i], follow_info);
-		tmp_folder_list[i][len] = 0;
-		
-		*follow_info_end = backup;
-	}
-	free(list_info);
-
-	*folder_list = tmp_folder_list;
-	
-	return *sh_num;
+	return get_all_folder(mount_path, sh_num, folder_list);
 }
 
 extern int get_all_folder(const char *const mount_path, int *sh_num, char ***folder_list){
 	DIR *pool_to_open;
 	struct dirent *dp;
 	char *testdir;
-	char **tmp_folder_list = NULL, **tmp_folder;
-	int len, i;
+	char **tmp_folder_list;
+	int len;
+
+	*sh_num = 0;
+	*folder_list = NULL;
 	
 	pool_to_open = opendir(mount_path);
 	if(pool_to_open == NULL){
 		usb_dbg("Can't opendir \"%s\".\n", mount_path);
 		return -1;
 	}
+	tmp_folder_list = calloc(MAX_SHARE_FOLDERS, sizeof(*tmp_folder_list));
+	if(tmp_folder_list == NULL){
+		closedir(pool_to_open);
+		return -1;
+	}
 	
-	*sh_num = 0;
 	while((dp = readdir(pool_to_open)) != NULL){
 		if(dp->d_name[0] == '.')
 			continue;
+		if (!smb_share_name_is_safe(dp->d_name)) {
+			usb_dbg("Skip folder with invalid SMB share name.\n");
+			continue;
+		}
 		
 		if(test_if_System_folder(dp->d_name) == 1)
 			continue;
@@ -268,6 +354,7 @@ extern int get_all_folder(const char *const mount_path, int *sh_num, char ***fol
 		testdir = (char *)malloc(sizeof(char)*(len+1));
 		if(testdir == NULL){
 			closedir(pool_to_open);
+			free_2_dimension_list(sh_num, &tmp_folder_list);
 			return -1;
 		}
 		snprintf(testdir, (len+1), "%s/%s", mount_path, dp->d_name);
@@ -277,36 +364,29 @@ extern int get_all_folder(const char *const mount_path, int *sh_num, char ***fol
 			continue;
 		}
 		free(testdir);
-		
-		tmp_folder = (char **)malloc(sizeof(char *)*(*sh_num+1));
-		if(tmp_folder == NULL){
-			usb_dbg("Can't malloc \"tmp_folder\".\n");
-			closedir(pool_to_open);
-			return -1;
+		if(*sh_num >= MAX_SHARE_FOLDERS){
+			/* Keep the first MAX_SHARE_FOLDERS instead of dropping them all. */
+			logmessage("disk", "more than %d folders in %s, sharing the first %d", MAX_SHARE_FOLDERS, mount_path, MAX_SHARE_FOLDERS);
+			break;
 		}
 		
 		len = strlen(dp->d_name);
-		tmp_folder[*sh_num] = (char *)malloc(sizeof(char)*(len+1));
-		if(tmp_folder[*sh_num] == NULL){
+		tmp_folder_list[*sh_num] = (char *)malloc(sizeof(char)*(len+1));
+		if(tmp_folder_list[*sh_num] == NULL){
 			usb_dbg("Can't malloc \"tmp_folder[%d]\".\n", *sh_num);
 			closedir(pool_to_open);
-			free(tmp_folder);
+			free_2_dimension_list(sh_num, &tmp_folder_list);
 			return -1;
 		}
-		strcpy(tmp_folder[*sh_num], dp->d_name);
-		if(*sh_num != 0){
-			for(i = 0; i < *sh_num; ++i)
-				tmp_folder[i] = tmp_folder_list[i];
-
-			free(tmp_folder_list);
-			tmp_folder_list = tmp_folder;
-		}
-		else
-			tmp_folder_list = tmp_folder;
+		strcpy(tmp_folder_list[*sh_num], dp->d_name);
 		
 		++(*sh_num);
 	}
 	closedir(pool_to_open);
+	if(*sh_num == 0){
+		free(tmp_folder_list);
+		tmp_folder_list = NULL;
+	}
 	
 	*folder_list = tmp_folder_list;
 	
@@ -357,19 +437,15 @@ extern void free_2_dimension_list(int *num, char ***list){
 	int i;
 	char **target = *list;
 	
-	if(*num <= 0 || target == NULL){
-		*num = 0;
-		return;
+	if(target != NULL){
+		for(i = 0; i < *num; ++i)
+			if(target[i] != NULL)
+				free(target[i]);
+		free(target);
 	}
 	
-	for(i = 0; i < *num; ++i)
-		if(target[i] != NULL)
-			free(target[i]);
-	
-	if(target != NULL)
-		free(target);
-	
 	*num = 0;
+	*list = NULL;
 }
 
 extern int initial_folder_list(const char *const mount_path){
@@ -404,7 +480,7 @@ extern int initial_folder_list(const char *const mount_path){
 	}
 	
 	// 3. write the folder info
-	fp = fopen(list_file, "w");
+	fp = open_metadata_file(list_file, "w");
 	if(fp == NULL){
 		usb_dbg("Can't create folder_list, \"%s\".\n", list_file);
 		free_2_dimension_list(&sh_num, &folder_list);
@@ -415,11 +491,15 @@ extern int initial_folder_list(const char *const mount_path){
 	fprintf(fp, "sh_num=%d\n", sh_num);
 	for(i = 0; i < sh_num; ++i)
 		fprintf(fp, "sh_name%d=%s\n", i, folder_list[i]);
-	fclose(fp);
+	result = ferror(fp);
+	if(fclose(fp) != 0)
+		result = 1;
+	if(result){
+		free_2_dimension_list(&sh_num, &folder_list);
+		free(list_file);
+		return -1;
+	}
 	free_2_dimension_list(&sh_num, &folder_list);
-	
-	// 4. set the check target of file.
-	set_file_integrity(list_file);
 	free(list_file);
 	
 	return 0;
@@ -486,7 +566,7 @@ extern int initial_var_file(const char *const account, const char *const mount_p
 	}
 
 	// 4. write the default content in the var file
-	if ((fp = fopen(var_file, "w")) == NULL) {
+	if ((fp = open_metadata_file(var_file, "w")) == NULL) {
 		usb_dbg("Can't create the var file, \"%s\".\n", var_file);
 		free_2_dimension_list(&sh_num, &folder_list);
 		free(var_file);
@@ -905,8 +985,42 @@ extern int modify_if_exist_new_folder(const char *const account, const char *con
 	}
 	
 	for (i = 0; i < sh_num; ++i) {
-		result = test_if_exist_share(mount_path, folder_list[i]);
-		if(result)
+		char line[PATH_MAX + 32];
+		char target_prefix[PATH_MAX + 3];
+		FILE *var_fp;
+		size_t prefix_len;
+		int found = 0;
+		int line_start = 1;
+
+		len = snprintf(target_prefix, sizeof(target_prefix), "*%s=", folder_list[i]);
+		if(len < 0 || (size_t)len >= sizeof(target_prefix)){
+			free_2_dimension_list(&sh_num, &folder_list);
+			free(var_file);
+			return -1;
+		}
+		prefix_len = (size_t)len;
+		var_fp = open_metadata_file(var_file, "r");
+		if(var_fp == NULL){
+			free_2_dimension_list(&sh_num, &folder_list);
+			free(var_file);
+			return -1;
+		}
+		while(fgets(line, sizeof(line), var_fp) != NULL){
+			if(line_start && strncmp(line, target_prefix, prefix_len) == 0){
+				found = 1;
+				break;
+			}
+			line_start = (strchr(line, '\n') != NULL);
+		}
+		if(ferror(var_fp))
+			found = -1;
+		fclose(var_fp);
+		if(found < 0){
+			free_2_dimension_list(&sh_num, &folder_list);
+			free(var_file);
+			return -1;
+		}
+		if(found)
 			continue;
 		
 		// 4. get the target
@@ -951,7 +1065,7 @@ extern int modify_if_exist_new_folder(const char *const account, const char *con
 		}
 		
 		// 6. add the information of the new folder
-		fp = fopen(var_file, "a+");
+		fp = open_metadata_file(var_file, "a+");
 		if (fp == NULL) {
 			usb_dbg("Can't write \"%s\".\n", var_file);
 			free_2_dimension_list(&sh_num, &folder_list);
@@ -1220,6 +1334,8 @@ int set_permission(const char *const account,
 		usb_dbg("correct Rights is 0, 1, 2, 3.\n");
 		return -1;
 	}
+	if (folder != NULL && !metadata_name_is_safe(folder))
+		return -1;
 	// 1. get the var file
 	if (get_var_file_name(account, mount_path, &var_file, is_group)) {
 		usb_dbg("Can't malloc \"var_file\".\n");
@@ -1275,7 +1391,7 @@ int set_permission(const char *const account,
 				(folder == NULL ? "Pool" : folder), account);
 		free(var_info);
 
-		fp = fopen(var_file, "a+");
+		fp = open_metadata_file(var_file, "a+");
 		if (fp == NULL) {
 			usb_dbg("1. Can't rewrite the file, \"%s\".\n",
 				var_file);
@@ -1365,7 +1481,7 @@ int set_permission(const char *const account,
 	follow_info[0] = '0' + flag;
 
 	// 7. rewrite the var file.
-	fp = fopen(var_file, "w");
+	fp = open_metadata_file(var_file, "w");
 	if (fp == NULL) {
 		usb_dbg("2. Can't rewrite the file, \"%s\".\n", var_file);
 		free(var_file);
@@ -1395,6 +1511,8 @@ extern int set_permission(const char *const account,
 		usb_dbg("correct Rights is 0, 1, 2, 3.\n");
 		return -1;
 	}
+	if (folder != NULL && !metadata_name_is_safe(folder))
+		return -1;
 	
 	// 1. get the var file
 	if(get_var_file_name(account, mount_path, &var_file, 0)){
@@ -1449,7 +1567,7 @@ extern int set_permission(const char *const account,
 			usb_dbg("No right about \"%s\" with \"%s\".\n", (folder == NULL?"Pool":folder), account);
 		free(var_info);
 		
-		fp = fopen(var_file, "a+");
+		fp = open_metadata_file(var_file, "a+");
 		if (fp == NULL) {
 			usb_dbg("1. Can't rewrite the file, \"%s\".\n", var_file);
 			free(var_file);
@@ -1530,7 +1648,7 @@ extern int set_permission(const char *const account,
 	follow_info[0] = '0'+flag;
 	
 	// 7. rewrite the var file.
-	fp = fopen(var_file, "w");
+	fp = open_metadata_file(var_file, "w");
 	if (fp == NULL) {
 		usb_dbg("2. Can't rewrite the file, \"%s\".\n", var_file);
 		free(var_file);
@@ -1603,7 +1721,7 @@ int add_folder_at_var_file(const char *const account,
 	}
 	free(var_info);
 
-	fp = fopen(var_file, "a+");
+	fp = open_metadata_file(var_file, "a+");
 	if (fp == NULL) {
 		usb_dbg("%s: Can't write \"%s\".\n", __FUNCTION__, var_file);
 		free(var_file);
@@ -1661,7 +1779,8 @@ int add_folder_at_var_file(const char *const account,
 }
 
 extern int add_folder(const char *const account, const char *const mount_path, const char *const folder){
-	int result, len;
+	int result;
+	mode_t old_umask;
 	int acc_num;
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
 	PMS_ACCOUNT_INFO_T *account_list, *follow_account;
@@ -1672,13 +1791,13 @@ extern int add_folder(const char *const account, const char *const mount_path, c
 	int i;
 	char **account_list;
 #endif
-	char *full_path;
+	char full_path[PATH_MAX];
 
-	if(mount_path == NULL || strlen(mount_path) <= 0){
+	if(!mount_path_is_safe(mount_path)){
 		usb_dbg("add_folder: No input, \"mount_path\".\n");
 		return -1;
 	}
-	if(folder == NULL || strlen(folder) <= 0){
+	if(!folder_component_is_safe(folder)){
 		usb_dbg("add_folder: No input, \"folder\".\n");
 		return -1;
 	}
@@ -1691,18 +1810,15 @@ extern int add_folder(const char *const account, const char *const mount_path, c
 	}
 
 	// 2. create the folder
-	len = strlen(mount_path)+strlen("/")+strlen(folder);
-	full_path = (char *)malloc(sizeof(char)*(len+1));
-	if(full_path == NULL){
-		usb_dbg("add_folder: Can't malloc \"full_path\".\n");
+	if (!make_folder_path(full_path, sizeof(full_path), mount_path, folder)) {
+		usb_dbg("add_folder: Folder path is too long.\n");
 		return -1;
 	}
-	snprintf(full_path, (len+1), "%s/%s", mount_path, folder);
-	full_path[len] = 0;
 
-	umask(0000);
+	/* 0777 on purpose (USB share folders), but do not leak umask 0 to the caller. */
+	old_umask = umask(0000);
 	result = mkdir(full_path, 0777);
-	free(full_path);
+	umask(old_umask);
 	if(result != 0){
 		usb_dbg("add_folder: To create \"%s\" is failed!\n", folder);
 		return -1;
@@ -1814,7 +1930,7 @@ int del_folder_at_var_file(const char *const account,
 	backup = *follow_info;
 	*follow_info = 0;
 
-	fp = fopen(var_file, "w");
+	fp = open_metadata_file(var_file, "w");
 	if (fp == NULL) {
 		usb_dbg("%s: Can't write \"%s\".\n", __FUNCTION__, var_file);
 		*follow_info = backup;
@@ -1841,7 +1957,7 @@ int del_folder_at_var_file(const char *const account,
 }
 
 extern int del_folder(const char *const mount_path, const char *const folder){
-	int result, len;
+	int result;
 	int acc_num;
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
 	PMS_ACCOUNT_INFO_T *account_list, *follow_account;
@@ -1852,40 +1968,34 @@ extern int del_folder(const char *const mount_path, const char *const folder){
 	int i;
 	char **account_list;
 #endif
-	char *full_path;
+	char full_path[PATH_MAX];
 
-	if(mount_path == NULL || strlen(mount_path) <= 0){
+	if(!mount_path_is_safe(mount_path)){
 		usb_dbg("No input, \"mount_path\".\n");
 		return -1;
 	}
-	if(folder == NULL || strlen(folder) <= 0){
+	if(!folder_component_is_safe(folder)){
 		usb_dbg("No input, \"folder\".\n");
 		return -1;
 	}
 
 	// 1. test if deleting the folder
-	len = strlen(mount_path)+strlen("/")+strlen(folder);
-	full_path = (char *)malloc(sizeof(char)*(len+1));
-	if(full_path == NULL){
-		usb_dbg("Can't malloc \"full_path\".\n");
+	if (!make_folder_path(full_path, sizeof(full_path), mount_path, folder)) {
+		usb_dbg("Folder path is too long.\n");
 		return -1;
 	}
-	snprintf(full_path, (len+1), "%s/%s", mount_path, folder);
-	full_path[len] = 0;
 
 	result = test_if_exist_share(mount_path, folder);
 	if(result == 0){
 		result = check_if_dir_exist(full_path);
 		if(result != 1){
 			usb_dbg("\"%s\" isn't already existed in %s.\n", folder, mount_path);
-			free(full_path);
 			return -1;
 		}
 	}
 
 	// 2. delete the folder
 	result = delete_file_or_dir(full_path);
-	free(full_path);
 	if(result != 0){
 		usb_dbg("To delete \"%s\" is failed!\n", folder);
 		return -1;
@@ -1950,6 +2060,8 @@ int mod_folder_at_var_file(const char *const account,
 	char *target, *new_target;
 	FILE *fp;
 	char *follow_info, backup;
+	if (!metadata_name_is_safe(folder) || !metadata_name_is_safe(new_folder))
+		return -1;
 
 	result = get_var_file_name(account, mount_path, &var_file, is_group);
 	if (result) {
@@ -2008,7 +2120,7 @@ int mod_folder_at_var_file(const char *const account,
 		return -1;
 	}
 
-	fp = fopen(var_file, "w");
+	fp = open_metadata_file(var_file, "w");
 	if (fp == NULL) {
 		usb_dbg("%s: Can't write \"%s\".\n", __FUNCTION__, var_file);
 		free(var_file);
@@ -2040,7 +2152,7 @@ int mod_folder_at_var_file(const char *const account,
 }
 
 extern int mod_folder(const char *const mount_path, const char *const folder, const char *const new_folder){
-	int result, len;
+	int result;
 	int acc_num;
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
 	PMS_ACCOUNT_INFO_T *account_list, *follow_account;
@@ -2051,40 +2163,27 @@ extern int mod_folder(const char *const mount_path, const char *const folder, co
 	int i;
 	char **account_list;
 #endif
-	char *full_path, *new_full_path;
+	char full_path[PATH_MAX], new_full_path[PATH_MAX];
 
-	if(mount_path == NULL || strlen(mount_path) <= 0){
+	if(!mount_path_is_safe(mount_path)){
 		usb_dbg("No input, \"mount_path\".\n");
 		return -1;
 	}
-	if(folder == NULL || strlen(folder) <= 0){
+	if(!folder_component_is_safe(folder)){
 		usb_dbg("No input, \"folder\".\n");
 		return -1;
 	}
-	if(new_folder == NULL || strlen(new_folder) <= 0){
+	if(!folder_component_is_safe(new_folder)){
 		usb_dbg("No input, \"new_folder\".\n");
 		return -1;
 	}
 
 	// 1. test if modifying the folder
-	len = strlen(mount_path)+strlen("/")+strlen(folder);
-	full_path = (char *)malloc(sizeof(char)*(len+1));
-	if(full_path == NULL){
-		usb_dbg("Can't malloc \"full_path\".\n");
+	if (!make_folder_path(full_path, sizeof(full_path), mount_path, folder) ||
+	    !make_folder_path(new_full_path, sizeof(new_full_path), mount_path, new_folder)) {
+		usb_dbg("Folder path is too long.\n");
 		return -1;
 	}
-	snprintf(full_path, (len+1), "%s/%s", mount_path, folder);
-	full_path[len] = 0;
-
-	len = strlen(mount_path)+strlen("/")+strlen(new_folder);
-	new_full_path = (char *)malloc(sizeof(char)*(len+1));
-	if(new_full_path == NULL){
-		usb_dbg("Can't malloc \"new_full_path\".\n");
-		free(full_path);
-		return -1;
-	}
-	snprintf(new_full_path, (len+1), "%s/%s", mount_path, new_folder);
-	new_full_path[len] = 0;
 
 	result = test_if_exist_share(mount_path, folder);
 	if(result == 0){
@@ -2092,8 +2191,6 @@ extern int mod_folder(const char *const mount_path, const char *const folder, co
 
 		if(result != 1){
 			usb_dbg("\"%s\" isn't already existed in %s.\n", folder, mount_path);
-			free(full_path);
-			free(new_full_path);
 			return -1;
 		}
 
@@ -2103,8 +2200,6 @@ extern int mod_folder(const char *const mount_path, const char *const folder, co
 
 	// 2. modify the folder
 	result = rename(full_path, new_full_path);
-	free(full_path);
-	free(new_full_path);
 	if(result != 0){
 		usb_dbg("To delete \"%s\" is failed!\n", folder);
 		return -1;

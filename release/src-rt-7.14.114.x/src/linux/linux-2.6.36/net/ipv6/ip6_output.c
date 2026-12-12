@@ -34,6 +34,7 @@
 #include <linux/netdevice.h>
 #include <linux/if_arp.h>
 #include <linux/in6.h>
+#include <linux/random.h>
 #include <linux/tcp.h>
 #include <linux/route.h>
 #include <linux/module.h>
@@ -563,14 +564,14 @@ static void ip6_copy_metadata(struct sk_buff *to, struct sk_buff *from)
 
 int ip6_find_1stfragopt(struct sk_buff *skb, u8 **nexthdr)
 {
-	u16 offset = sizeof(struct ipv6hdr);
-	struct ipv6_opt_hdr *exthdr =
-				(struct ipv6_opt_hdr *)(ipv6_hdr(skb) + 1);
+	unsigned int offset = sizeof(struct ipv6hdr);
 	unsigned int packet_len = skb->tail - skb->network_header;
 	int found_rhdr = 0;
 	*nexthdr = &ipv6_hdr(skb)->nexthdr;
 
-	while (offset + 1 <= packet_len) {
+	while (offset <= packet_len) {
+		struct ipv6_opt_hdr *exthdr;
+		unsigned int len;
 
 		switch (**nexthdr) {
 
@@ -591,46 +592,37 @@ int ip6_find_1stfragopt(struct sk_buff *skb, u8 **nexthdr)
 			return offset;
 		}
 
-		offset += ipv6_optlen(exthdr);
-		*nexthdr = &exthdr->nexthdr;
+		if (offset + sizeof(struct ipv6_opt_hdr) > packet_len)
+			return -EINVAL;
+
 		exthdr = (struct ipv6_opt_hdr *)(skb_network_header(skb) +
 						 offset);
+		len = ipv6_optlen(exthdr);
+		if (offset >= IPV6_MAXPLEN || len >= IPV6_MAXPLEN - offset)
+			return -EINVAL;
+
+		offset += len;
+		*nexthdr = &exthdr->nexthdr;
 	}
 
-	return offset;
+	return -EINVAL;
 }
 
 
-#define FID_HASH_SZ 16
-static u32 hashidentrnd __read_mostly;
-static u32 ipv6_fragmentation_id[FID_HASH_SZ];
-
-static int __init initialize_hashidentrnd(void)
+static u32 __ipv6_select_ident(void)
 {
-	get_random_bytes(&hashidentrnd, sizeof(hashidentrnd));
-	return 0;
-}
-
-late_initcall_sync(initialize_hashidentrnd);
-
-static u32 __ipv6_select_ident(const struct in6_addr *addr)
-{
-	u32 newid, oldid, hash = jhash2((u32 *)addr, 4, hashidentrnd);
-	u32 *pid = &ipv6_fragmentation_id[hash % FID_HASH_SZ];
+	u32 id;
 
 	do {
-		oldid = *pid;
-		newid = oldid + 1;
-		if (!(hash + newid))
-			newid++;
-	} while (cmpxchg(pid, oldid, newid) != oldid);
+		id = prandom_u32();
+	} while (!id);
 
-	return hash + newid;
+	return id;
 }
 
 void ipv6_select_ident(struct frag_hdr *fhdr, struct rt6_info *rt)
 {
-	fhdr->identification = htonl(__ipv6_select_ident(&rt->rt6i_dst.addr));
+	fhdr->identification = htonl(__ipv6_select_ident());
 }
 
 static int ip6_fragment(struct sk_buff *skb, int (*output)(struct sk_buff *))
@@ -640,13 +632,17 @@ static int ip6_fragment(struct sk_buff *skb, int (*output)(struct sk_buff *))
 	struct ipv6_pinfo *np = skb->sk ? inet6_sk(skb->sk) : NULL;
 	struct ipv6hdr *tmp_hdr;
 	struct frag_hdr *fh;
-	unsigned int mtu, hlen, left, len;
+	unsigned int mtu, left, len;
 	__be32 frag_id = 0;
-	int ptr, offset = 0, err=0;
+	int hlen, ptr, offset = 0, err=0;
 	u8 *prevhdr, nexthdr = 0;
 	struct net *net = dev_net(skb_dst(skb)->dev);
 
 	hlen = ip6_find_1stfragopt(skb, &prevhdr);
+	if (hlen < 0) {
+		err = hlen;
+		goto fail;
+	}
 	nexthdr = *prevhdr;
 
 	mtu = ip6_skb_dst_mtu(skb);
@@ -667,7 +663,16 @@ static int ip6_fragment(struct sk_buff *skb, int (*output)(struct sk_buff *))
 		if (np->frag_size)
 			mtu = np->frag_size;
 	}
+	if (hlen >= skb->len || mtu <= sizeof(struct frag_hdr) ||
+	    hlen >= mtu - sizeof(struct frag_hdr)) {
+		err = -EINVAL;
+		goto fail;
+	}
 	mtu -= hlen + sizeof(struct frag_hdr);
+	if (mtu < 8 && skb->len - hlen > mtu) {
+		err = -EINVAL;
+		goto fail;
+	}
 
 	if (skb_has_frags(skb)) {
 		int first_len = skb_pagelen(skb);
@@ -1072,6 +1077,7 @@ static inline int ip6_ufo_append_data(struct sock *sk,
 
 {
 	struct sk_buff *skb;
+	int new_skb = 0;
 	int err;
 
 	/* There is support for UDP large send offload by network
@@ -1084,6 +1090,7 @@ static inline int ip6_ufo_append_data(struct sock *sk,
 			(flags & MSG_DONTWAIT), &err);
 		if (skb == NULL)
 			return -ENOMEM;
+		new_skb = 1;
 
 		/* reserve space for Hardware header */
 		skb_reserve(skb, hh_len);
@@ -1110,19 +1117,21 @@ static inline int ip6_ufo_append_data(struct sock *sk,
 		/* Specify the length of each IPv6 datagram fragment.
 		 * It has to be a multiple of 8.
 		 */
-		skb_shinfo(skb)->gso_size = (mtu - fragheaderlen -
+		if (new_skb) {
+			skb_shinfo(skb)->gso_size = (mtu - fragheaderlen -
 					     sizeof(struct frag_hdr)) & ~7;
-		skb_shinfo(skb)->gso_type = SKB_GSO_UDP;
-		ipv6_select_ident(&fhdr, rt);
-		skb_shinfo(skb)->ip6_frag_id = fhdr.identification;
-		__skb_queue_tail(&sk->sk_write_queue, skb);
-
+			skb_shinfo(skb)->gso_type = SKB_GSO_UDP;
+			ipv6_select_ident(&fhdr, rt);
+			skb_shinfo(skb)->ip6_frag_id = fhdr.identification;
+			__skb_queue_tail(&sk->sk_write_queue, skb);
+		}
 		return 0;
 	}
 	/* There is not enough support do UPD LSO,
 	 * so follow normal path
 	 */
-	kfree_skb(skb);
+	if (new_skb)
+		kfree_skb(skb);
 
 	return err;
 }
@@ -1242,6 +1251,27 @@ int ip6_append_data(struct sock *sk, int getfrag(void *from, char *to,
 
 
 	inet->cork.length += length;
+	skb = skb_peek_tail(&sk->sk_write_queue);
+	if (skb && skb_is_gso(skb)) {
+		if (length > mtu && dontfrag &&
+		    (sk->sk_protocol == IPPROTO_UDP ||
+		     sk->sk_protocol == IPPROTO_RAW)) {
+			ipv6_local_rxpmtu(sk, fl, mtu-exthdrlen);
+			err = -EMSGSIZE;
+			goto error;
+		}
+		if (sk->sk_protocol != IPPROTO_UDP ||
+		    !(rt->dst.dev->features & NETIF_F_UFO)) {
+			err = -EOPNOTSUPP;
+			goto error;
+		}
+		err = ip6_ufo_append_data(sk, getfrag, from, length,
+					  hh_len, fragheaderlen, transhdrlen,
+					  mtu, flags, rt);
+		if (err)
+			goto error;
+		return 0;
+	}
 	if (length > mtu) {
 		int proto = sk->sk_protocol;
 		if (dontfrag && (proto == IPPROTO_UDP || proto == IPPROTO_RAW)){
@@ -1249,7 +1279,7 @@ int ip6_append_data(struct sock *sk, int getfrag(void *from, char *to,
 			return -EMSGSIZE;
 		}
 
-		if (proto == IPPROTO_UDP &&
+		if (!skb && proto == IPPROTO_UDP &&
 		    (rt->dst.dev->features & NETIF_F_UFO)) {
 
 			err = ip6_ufo_append_data(sk, getfrag, from, length,
@@ -1261,7 +1291,7 @@ int ip6_append_data(struct sock *sk, int getfrag(void *from, char *to,
 		}
 	}
 
-	if ((skb = skb_peek_tail(&sk->sk_write_queue)) == NULL)
+	if (skb == NULL)
 		goto alloc_new_skb;
 
 	while (length > 0) {
@@ -1293,6 +1323,11 @@ alloc_new_skb:
 			datalen = length + fraggap;
 			if (datalen > (inet->cork.length <= mtu && !(inet->cork.flags & IPCORK_ALLFRAG) ? mtu : maxfraglen) - fragheaderlen)
 				datalen = maxfraglen - fragheaderlen;
+			if (fraggap > datalen ||
+			    transhdrlen > datalen - fraggap) {
+				err = -EINVAL;
+				goto error;
+			}
 
 			fraglen = datalen + fragheaderlen;
 			if ((flags & MSG_MORE) &&

@@ -41,6 +41,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <net/if.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if_arp.h>
@@ -272,54 +273,345 @@ add_routes(char *prefix, char *var, char *ifname)
 	return 0;
 }
 
+static unsigned int
+dhcp_route_prefix_mask(int prefix)
+{
+	return htonl(prefix ? 0xffffffffU << (32 - prefix) : 0);
+}
+
+static int
+dhcp_route_mask_prefix(const char *netmask, int *prefix)
+{
+	struct in_addr mask;
+	unsigned int bits, bit;
+	int i, count = 0, zero_seen = 0;
+
+	if (!netmask || inet_pton(AF_INET, netmask, &mask) != 1)
+		return 0;
+
+	bits = ntohl(mask.s_addr);
+	for (i = 0, bit = 0x80000000U; i < 32; i++, bit >>= 1) {
+		if (bits & bit) {
+			if (zero_seen)
+				return 0;
+			count++;
+		} else
+			zero_seen = 1;
+	}
+	if (prefix)
+		*prefix = count;
+	return 1;
+}
+
+static int
+dhcp_route_parse_prefix(const char *text, int *prefix)
+{
+	char *end;
+	const char *digit;
+	long value;
+
+	if (!text || !*text)
+		return 0;
+	for (digit = text; *digit; digit++) {
+		if (!isdigit((unsigned char)*digit))
+			return 0;
+	}
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (errno || *end || value < 1 || value > 32)
+		return 0;
+	*prefix = (int)value;
+	return 1;
+}
+
+static int
+dhcp_route_prefixes_overlap(struct in_addr first, int first_prefix,
+		struct in_addr second, int second_prefix)
+{
+	struct in_addr mask;
+	int common_prefix = first_prefix < second_prefix ? first_prefix : second_prefix;
+
+	mask.s_addr = dhcp_route_prefix_mask(common_prefix);
+	return (first.s_addr & mask.s_addr) == (second.s_addr & mask.s_addr);
+}
+
+static int
+dhcp_route_overlaps_subnet(struct in_addr destination, int prefix,
+		const char *local_ip, const char *local_netmask)
+{
+	struct in_addr local_address;
+	int local_prefix;
+
+	if (!local_ip || !*local_ip ||
+	    inet_pton(AF_INET, local_ip, &local_address) != 1 ||
+	    !dhcp_route_mask_prefix(local_netmask, &local_prefix))
+		return 0;
+
+	return dhcp_route_prefixes_overlap(destination, prefix, local_address, local_prefix);
+}
+
+static char *
+dhcp_route_next_token(char **cursor)
+{
+	char *token;
+
+	while (*cursor && **cursor && isspace((unsigned char)**cursor))
+		(*cursor)++;
+	if (!*cursor || !**cursor)
+		return NULL;
+
+	token = *cursor;
+	while (**cursor && !isspace((unsigned char)**cursor))
+		(*cursor)++;
+	if (**cursor)
+		*(*cursor)++ = '\0';
+	return token;
+}
+
+static int
+dhcp_route_overlaps_local(struct in_addr destination, int prefix, const char *wan_ifname)
+{
+	static const struct {
+		const char *address;
+		int prefix;
+	} reserved[] = {
+		{ "0.0.0.0", 8 }, { "127.0.0.0", 8 }, { "169.254.0.0", 16 },
+		{ "224.0.0.0", 4 }, { "240.0.0.0", 4 }
+	};
+	struct ifaddrs *addresses = NULL, *entry;
+	struct in_addr local_address;
+	char key[32], *copy, *cursor, *record;
+	int i, unit, overlapped = 0;
+
+	for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+		if (inet_pton(AF_INET, reserved[i].address, &local_address) == 1 &&
+		    dhcp_route_prefixes_overlap(destination, prefix, local_address, reserved[i].prefix))
+			return 1;
+	}
+
+	if (dhcp_route_overlaps_subnet(destination, prefix,
+			nvram_safe_get("lan_ipaddr"), nvram_safe_get("lan_netmask")))
+		return 1;
+
+	for (unit = 1; unit <= 2; unit++) {
+		snprintf(key, sizeof(key), "vpn_server%d_sn", unit);
+		copy = strdup(nvram_safe_get(key));
+		snprintf(key, sizeof(key), "vpn_server%d_nm", unit);
+		if (!copy)
+			return 1;
+		if (dhcp_route_overlaps_subnet(destination, prefix, copy, nvram_safe_get(key))) {
+			free(copy);
+			return 1;
+		}
+		free(copy);
+	}
+
+	copy = strdup(nvram_safe_get("subnet_rulelist"));
+	if (!copy)
+		return 1;
+	cursor = copy;
+	while ((record = strsep(&cursor, "<")) != NULL) {
+		char *name = strsep(&record, ">");
+		char *ipaddr = strsep(&record, ">");
+		char *netmask = strsep(&record, ">");
+		(void)name;
+		if (ipaddr && netmask && dhcp_route_overlaps_subnet(destination, prefix, ipaddr, netmask)) {
+			free(copy);
+			return 1;
+		}
+	}
+	free(copy);
+
+	copy = strdup(nvram_safe_get("lan_route"));
+	if (!copy)
+		return 1;
+	cursor = copy;
+	while ((record = dhcp_route_next_token(&cursor)) != NULL) {
+		char *fields = record;
+		char *ipaddr = strsep(&fields, ":");
+		char *netmask = strsep(&fields, ":");
+		if (ipaddr && netmask && dhcp_route_overlaps_subnet(destination, prefix, ipaddr, netmask)) {
+			free(copy);
+			return 1;
+		}
+	}
+	free(copy);
+
+	if (getifaddrs(&addresses) != 0)
+		return 1;
+	for (entry = addresses; entry; entry = entry->ifa_next) {
+		struct sockaddr_in *address, *netmask;
+		char mask_text[INET_ADDRSTRLEN];
+		int local_prefix;
+		if (!entry->ifa_name || !strcmp(entry->ifa_name, wan_ifname) ||
+		    !entry->ifa_addr || !entry->ifa_netmask ||
+		    entry->ifa_addr->sa_family != AF_INET || entry->ifa_netmask->sa_family != AF_INET)
+			continue;
+		address = (struct sockaddr_in *)entry->ifa_addr;
+		netmask = (struct sockaddr_in *)entry->ifa_netmask;
+		if (!inet_ntop(AF_INET, &netmask->sin_addr, mask_text, sizeof(mask_text)) ||
+		    !dhcp_route_mask_prefix(mask_text, &local_prefix))
+			continue;
+		if (dhcp_route_prefixes_overlap(destination, prefix, address->sin_addr, local_prefix)) {
+			overlapped = 1;
+			break;
+		}
+	}
+	freeifaddrs(addresses);
+	return overlapped;
+}
+
+static int
+wan_dns_route_allowed(const char *address, const char *wan_ifname)
+{
+	struct in_addr destination;
+
+	return address && inet_pton(AF_INET, address, &destination) == 1 &&
+		!dhcp_route_overlaps_local(destination, 32, wan_ifname);
+}
+
+static int
+dhcp_route_gateway_on_link(const char *wan_ipaddr, const char *wan_netmask, const char *gateway)
+{
+	struct in_addr address, mask, router;
+	unsigned int host_gateway, host_address, host_mask, host_network;
+	int wan_prefix;
+
+	if (!wan_ipaddr || inet_pton(AF_INET, wan_ipaddr, &address) != 1 ||
+	    address.s_addr == INADDR_ANY || !wan_netmask ||
+	    inet_pton(AF_INET, wan_netmask, &mask) != 1 ||
+	    !dhcp_route_mask_prefix(wan_netmask, &wan_prefix) || wan_prefix == 0 || !gateway ||
+	    inet_pton(AF_INET, gateway, &router) != 1 || router.s_addr == INADDR_ANY)
+		return 0;
+
+	host_gateway = ntohl(router.s_addr);
+	if ((host_gateway & 0xff000000U) == 0 ||
+	    (host_gateway & 0xff000000U) == 0x7f000000U ||
+	    (host_gateway & 0xf0000000U) >= 0xe0000000U ||
+	    router.s_addr == address.s_addr)
+		return 0;
+	if (wan_prefix <= 30) {
+		host_address = ntohl(address.s_addr);
+		host_mask = ntohl(mask.s_addr);
+		host_network = host_address & host_mask;
+		if (host_gateway == host_network || host_gateway == (host_network | ~host_mask))
+			return 0;
+	}
+
+	return (address.s_addr & mask.s_addr) == (router.s_addr & mask.s_addr);
+}
+
+static void
+add_validated_dhcp_route(char *ifname, int metric, const char *ipaddr,
+		int prefix, const char *gateway, const char *wan_ipaddr, const char *wan_netmask)
+{
+	struct in_addr destination, mask;
+	char network[INET_ADDRSTRLEN], netmask[INET_ADDRSTRLEN];
+
+	if (prefix < 1 || prefix > 32 || !ipaddr || inet_pton(AF_INET, ipaddr, &destination) != 1 ||
+	    destination.s_addr == INADDR_ANY) {
+		logmessage("wan", "Reject malformed DHCP route %s/%d via %s on %s",
+			ipaddr ? ipaddr : "(null)", prefix, gateway ? gateway : "(null)", ifname);
+		return;
+	}
+	if (!dhcp_route_gateway_on_link(wan_ipaddr, wan_netmask, gateway)) {
+		logmessage("wan", "Reject DHCP route %s/%d via off-link gateway %s on %s",
+			ipaddr, prefix, gateway ? gateway : "(null)", ifname);
+		return;
+	}
+	if (dhcp_route_overlaps_local(destination, prefix, ifname)) {
+		logmessage("wan", "Reject DHCP route %s/%d via %s on %s: local overlap or validation unavailable",
+			ipaddr, prefix, gateway, ifname);
+		return;
+	}
+
+	mask.s_addr = dhcp_route_prefix_mask(prefix);
+	destination.s_addr &= mask.s_addr;
+	if (!inet_ntop(AF_INET, &destination, network, sizeof(network)) ||
+	    !inet_ntop(AF_INET, &mask, netmask, sizeof(netmask)))
+		return;
+	route_add(ifname, metric + 1, network, (char *)gateway, netmask);
+}
+
 static void
 add_dhcp_routes(char *prefix, char *ifname, int metric)
 {
 	char *routes, *tmp;
 	char nvname[sizeof("wanXXXXXXXXXX_routesXXX")];
-	char *ipaddr, *gateway;
-	char netmask[sizeof("255.255.255.255")];
-	struct in_addr mask;
+	char *ipaddr, *gateway, *prefix_text, *wan_ipaddr, *wan_netmask;
+	char wan_ip[INET_ADDRSTRLEN], wan_mask[INET_ADDRSTRLEN];
 	int netsize;
 
 	if (nvram_get_int("dr_enable_x") == 0)
 		return;
+	wan_ipaddr = nvram_safe_get(strcat_r(prefix, "ipaddr", nvname));
+	wan_netmask = nvram_safe_get(strcat_r(prefix, "netmask", nvname));
+	strlcpy(wan_ip, wan_ipaddr, sizeof(wan_ip));
+	strlcpy(wan_mask, wan_netmask, sizeof(wan_mask));
 
 	/* classful static routes */
 	routes = strdup(nvram_safe_get(strcat_r(prefix, "routes", nvname)));
 	for (tmp = routes; tmp && *tmp; ) {
-		ipaddr  = strsep(&tmp, "/");
-		gateway = strsep(&tmp, " ");
-		if (gateway && inet_addr(ipaddr) != INADDR_ANY)
-			route_add(ifname, metric + 1, ipaddr, gateway, netmask);
+		struct in_addr address;
+		unsigned int host_address;
+		ipaddr = dhcp_route_next_token(&tmp);
+		gateway = dhcp_route_next_token(&tmp);
+		if (!ipaddr || !gateway)
+			break;
+		if (inet_pton(AF_INET, ipaddr, &address) != 1)
+			continue;
+		host_address = ntohl(address.s_addr);
+		if ((host_address & 0x80000000U) == 0)
+			netsize = 8;
+		else if ((host_address & 0xc0000000U) == 0x80000000U)
+			netsize = 16;
+		else if ((host_address & 0xe0000000U) == 0xc0000000U)
+			netsize = 24;
+		else
+			continue;
+		add_validated_dhcp_route(ifname, metric, ipaddr, netsize, gateway, wan_ip, wan_mask);
 	}
 	free(routes);
 
 	/* ms claseless static routes */
 	routes = strdup(nvram_safe_get(strcat_r(prefix, "routes_ms", nvname)));
 	for (tmp = routes; tmp && *tmp; ) {
-		ipaddr  = strsep(&tmp, "/");
-		netsize = atoi(strsep(&tmp, " "));
-		gateway = strsep(&tmp, " ");
-		if (gateway && netsize > 0 && netsize <= 32 && inet_addr(ipaddr) != INADDR_ANY) {
-			mask.s_addr = htonl(0xffffffff << (32 - netsize));
-			strcpy(netmask, inet_ntoa(mask));
-			route_add(ifname, metric + 1, ipaddr, gateway, netmask);
+		ipaddr = dhcp_route_next_token(&tmp);
+		prefix_text = ipaddr ? strchr(ipaddr, '/') : NULL;
+		if (!prefix_text)
+			break;
+		*prefix_text++ = '\0';
+		if (!dhcp_route_parse_prefix(prefix_text, &netsize)) {
+			gateway = dhcp_route_next_token(&tmp);
+			if (!gateway)
+				break;
+			continue;
 		}
+		gateway = dhcp_route_next_token(&tmp);
+		if (!gateway)
+			break;
+		add_validated_dhcp_route(ifname, metric, ipaddr, netsize, gateway, wan_ip, wan_mask);
 	}
 	free(routes);
 
 	/* rfc3442 classless static routes */
 	routes = strdup(nvram_safe_get(strcat_r(prefix, "routes_rfc", nvname)));
 	for (tmp = routes; tmp && *tmp; ) {
-		ipaddr  = strsep(&tmp, "/");
-		netsize = atoi(strsep(&tmp, " "));
-		gateway = strsep(&tmp, " ");
-		if (gateway && netsize > 0 && netsize <= 32 && inet_addr(ipaddr) != INADDR_ANY) {
-			mask.s_addr = htonl(0xffffffff << (32 - netsize));
-			strcpy(netmask, inet_ntoa(mask));
-			route_add(ifname, metric + 1, ipaddr, gateway, netmask);
+		ipaddr = dhcp_route_next_token(&tmp);
+		prefix_text = ipaddr ? strchr(ipaddr, '/') : NULL;
+		if (!prefix_text)
+			break;
+		*prefix_text++ = '\0';
+		if (!dhcp_route_parse_prefix(prefix_text, &netsize)) {
+			gateway = dhcp_route_next_token(&tmp);
+			if (!gateway)
+				break;
+			continue;
 		}
+		gateway = dhcp_route_next_token(&tmp);
+		if (!gateway)
+			break;
+		add_validated_dhcp_route(ifname, metric, ipaddr, netsize, gateway, wan_ip, wan_mask);
 	}
 	free(routes);
 }
@@ -841,23 +1133,79 @@ void update_wan6_state(char *prefix, int state, int reason)
 // arp -na
 
 #ifdef RTCONFIG_DSL_REMOTE
-static int start_ipoa()
+static int ipoa_read_static_ipv4(int unit, const char *field, char *address)
+{
+	char name[64];
+	const char *value;
+	struct in_addr parsed;
+
+	snprintf(name, sizeof(name), "wan%d_%s_x", unit, field);
+	value = nvram_safe_get(name);
+	if (inet_pton(AF_INET, value, &parsed) != 1)
+		return -1;
+	snprintf(address, INET_ADDRSTRLEN, "%s", value);
+	return 0;
+}
+
+static int ipoa_get_static_config(int unit, char *gateway, char *neighbor_prefix,
+				  int *neighbor_count, int *neighbor_base)
+{
+	char ip_addr[INET_ADDRSTRLEN];
+	char ip_mask[INET_ADDRSTRLEN];
+	char *last_dot;
+	size_t prefix_len;
+	int last_ip_num;
+	int mask_last_ip_num;
+
+	if (ipoa_read_static_ipv4(unit, "gateway", gateway) != 0 ||
+	    ipoa_read_static_ipv4(unit, "ipaddr", ip_addr) != 0 ||
+	    ipoa_read_static_ipv4(unit, "netmask", ip_mask) != 0 ||
+	    strncmp(ip_mask, "255.255.255.", 12) != 0)
+		return -1;
+
+	last_dot = strrchr(ip_addr, '.');
+	if (last_dot == NULL)
+		return -1;
+	prefix_len = last_dot - ip_addr;
+	if (prefix_len >= INET_ADDRSTRLEN)
+		return -1;
+	memcpy(neighbor_prefix, ip_addr, prefix_len);
+	neighbor_prefix[prefix_len] = '\0';
+
+	last_ip_num = atoi(last_dot + 1);
+	last_dot = strrchr(ip_mask, '.');
+	if (last_dot == NULL)
+		return -1;
+	mask_last_ip_num = atoi(last_dot + 1);
+	if (mask_last_ip_num & (mask_last_ip_num + 1))
+		return -1;
+
+	*neighbor_count = ((~mask_last_ip_num) + 1) & 0xff;
+	*neighbor_base = last_ip_num & mask_last_ip_num;
+	return 0;
+}
+
+static void ipoa_report_config_error(void)
+{
+	FILE *fp_log = fopen("/tmp/adsl/ipoa_too_many_neighbors.txt", "w");
+
+	if (fp_log != NULL) {
+		fputs("ErrorMsg", fp_log);
+		fclose(fp_log);
+	}
+}
+
+static int start_ipoa(int unit)
 {
 	char tc_mac[32];
-	char ip_addr[32];
-	char ip_mask[32];
-	char ip_gateway[32];
+	char ip_gateway[INET_ADDRSTRLEN];
 	int try_cnt;
 	FILE* fp_dsl_mac;
-	FILE* fp_log;
 
 	int NeighborIpNum;
 	int i;
 	int NeiBaseIpNum;
-	int LastIpNum;
-	int NetMaskLastIpNum;
-	char NeighborIpPrefix[32];
-	int ip_addr_dot_cnt;
+	char NeighborIpPrefix[INET_ADDRSTRLEN];
 	char CmdBuf[128];
 
 	// mac address is adsl mac
@@ -873,54 +1221,11 @@ static int start_ipoa()
 		usleep(1000*1000);
 	}
 
-#ifdef RTCONFIG_DUALWAN
-	if (get_dualwan_secondary()==WANS_DUALWAN_IF_DSL)
-	{
-		strcpy(ip_gateway, nvram_safe_get("wan1_gateway"));
-		strcpy(ip_addr, nvram_safe_get("wan1_ipaddr"));
-		strcpy(ip_mask, nvram_safe_get("wan1_netmask"));
-	}
-	else
-	{
-		strcpy(ip_gateway, nvram_safe_get("wan0_gateway"));
-		strcpy(ip_addr, nvram_safe_get("wan0_ipaddr"));
-		strcpy(ip_mask, nvram_safe_get("wan0_netmask"));
-	}
-#else
-	strcpy(ip_gateway, nvram_safe_get("wan0_gateway"));
-	strcpy(ip_addr, nvram_safe_get("wan0_ipaddr"));
-	strcpy(ip_mask, nvram_safe_get("wan0_netmask"));
-#endif
-
-	// we only support maximum 256 neighbor host
-	if (strncmp("255.255.255",ip_mask,11) != 0)
-	{
-		fp_log = fopen("/tmp/adsl/ipoa_too_many_neighbors.txt","w");
-		fputs("ErrorMsg",fp_log);
-		fclose(fp_log);
+	if (ipoa_get_static_config(unit, ip_gateway, NeighborIpPrefix,
+				   &NeighborIpNum, &NeiBaseIpNum) != 0) {
+		ipoa_report_config_error();
 		return -1;
 	}
-
-//
-// do not send arp to neighborhood and gateway
-//
-
-	ip_addr_dot_cnt = 0;
-	for (i=0; i<sizeof(NeighborIpPrefix); i++)
-	{
-		if (ip_addr[i] == '.')
-		{
-			ip_addr_dot_cnt++;
-			if (ip_addr_dot_cnt >= 3) break;
-		}
-		NeighborIpPrefix[i]=ip_addr[i];
-	}
-	NeighborIpPrefix[i] = 0;
-
-	LastIpNum = atoi(&ip_addr[i+1]);
-	NetMaskLastIpNum = atoi(&ip_mask[12]);
-	NeighborIpNum = ((~NetMaskLastIpNum) + 1)&0xff;
-	NeiBaseIpNum = LastIpNum & NetMaskLastIpNum;
 
 	//
 	// add gateway host
@@ -945,70 +1250,21 @@ static int start_ipoa()
 	return 0;
 }
 
-static int stop_ipoa()
+static int stop_ipoa(int unit)
 {
-	char ip_addr[32];
-	char ip_mask[32];
-	char ip_gateway[32];
-	FILE* fp_log;
+	char ip_gateway[INET_ADDRSTRLEN];
 
 	int NeighborIpNum;
 	int i;
 	int NeiBaseIpNum;
-	int LastIpNum;
-	int NetMaskLastIpNum;
-	char NeighborIpPrefix[32];
-	int ip_addr_dot_cnt;
+	char NeighborIpPrefix[INET_ADDRSTRLEN];
 	char CmdBuf[128];
 
-#ifdef RTCONFIG_DUALWAN
-		if (get_dualwan_secondary()==WANS_DUALWAN_IF_DSL)
-		{
-			strcpy(ip_gateway, nvram_safe_get("wan1_gateway"));
-			strcpy(ip_addr, nvram_safe_get("wan1_ipaddr"));
-			strcpy(ip_mask, nvram_safe_get("wan1_netmask"));
-		}
-		else
-		{
-			strcpy(ip_gateway, nvram_safe_get("wan0_gateway"));
-			strcpy(ip_addr, nvram_safe_get("wan0_ipaddr"));
-			strcpy(ip_mask, nvram_safe_get("wan0_netmask"));
-		}
-#else
-		strcpy(ip_gateway, nvram_safe_get("wan0_gateway"));
-		strcpy(ip_addr, nvram_safe_get("wan0_ipaddr"));
-		strcpy(ip_mask, nvram_safe_get("wan0_netmask"));
-#endif
-
-	// we only support maximum 256 neighbor host
-	if (strncmp("255.255.255",ip_mask,11) != 0)
-	{
-		fp_log = fopen("/tmp/adsl/ipoa_too_many_neighbors.txt","w");
-		fputs("ErrorMsg",fp_log);
-		fclose(fp_log);
+	if (ipoa_get_static_config(unit, ip_gateway, NeighborIpPrefix,
+				   &NeighborIpNum, &NeiBaseIpNum) != 0) {
+		ipoa_report_config_error();
 		return -1;
 	}
-
-	//
-	// do not send arp to neighborhood and gateway
-	//
-
-	ip_addr_dot_cnt = 0;
-	for (i=0; i<sizeof(NeighborIpPrefix); i++)
-	{
-		if (ip_addr[i] == '.')
-		{
-			ip_addr_dot_cnt++;
-			if (ip_addr_dot_cnt >= 3) break;
-		}
-		NeighborIpPrefix[i]=ip_addr[i];
-	}
-	NeighborIpPrefix[i] = 0;
-
-	LastIpNum = atoi(&ip_addr[i+1]);
-	NetMaskLastIpNum = atoi(&ip_mask[12]);
-	NeighborIpNum = ((~NetMaskLastIpNum) + 1)&0xff;
-	NeiBaseIpNum = LastIpNum & NetMaskLastIpNum;
 
 	//
 	// delete gateway host
@@ -2111,7 +2367,8 @@ TRACE_PT("3g begin with %s.\n", wan_ifname);
 			if (get_dsl_prefix_by_wan_unit(unit, dsl_prefix, sizeof(dsl_prefix)) == 0)
 			(
 				if (nvram_pf_match(dsl_prefix, "proto", "ipoa"))
-					start_ipoa();
+					start_ipoa(unit);
+			}
 #endif
 
 			/* MTU */
@@ -2433,7 +2690,7 @@ stop_wan_if(int unit)
 	if (get_dsl_prefix_by_wan_unit(unit, dsl_prefix, sizeof(dsl_prefix)) == 0)
 	{
 		if (nvram_pf_match(dsl_prefix, "proto", "ipoa"))
-			stop_ipoa();
+			stop_ipoa(unit);
 	}
 #endif
 
@@ -2573,7 +2830,7 @@ int update_resolvconf(void)
 	char wan_xdns_buf[sizeof("255.255.255.255 ")*2], wan_xdomain_buf[256];
 	char domain[64], *next_domain;
 	int primary_unit = wan_primary_ifunit();
-	int unit, lock;
+	int unit, lock, skip_wan_domain = 0;
 #ifdef RTCONFIG_YANDEXDNS
 	int yadns_mode = nvram_get_int("yadns_enable_x") ? nvram_get_int("yadns_mode") : YADNS_DISABLED;
 #endif
@@ -2584,6 +2841,13 @@ int update_resolvconf(void)
 #if defined(RTCONFIG_VPNC) && !defined(RTCONFIG_VPN_FUSION)
 	if (is_vpnc_dns_active())
 		return 0;
+#endif
+
+#if defined(RTCONFIG_DNSPRIVACY) || defined(RTCONFIG_DNSCRYPT)
+	skip_wan_domain = dnspriv_enable;
+#endif
+#ifdef RTCONFIG_OPENVPN
+	skip_wan_domain |= ovpn_skip_dnsmasq();
 #endif
 
 	lock = file_lock("resolv");
@@ -2665,27 +2929,30 @@ int update_resolvconf(void)
 				}
 			} while (0);
 
-			wan_domain = nvram_safe_get_r(strcat_r(prefix, "domain", tmp), wan_domain_buf, sizeof(wan_domain_buf));
-			foreach (tmp, wan_dns, next) {
-				foreach(domain, wan_domain, next_domain)
-					fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
+			if (!skip_wan_domain) {
+				wan_domain = nvram_safe_get_r(strcat_r(prefix, "domain", tmp), wan_domain_buf, sizeof(wan_domain_buf));
+				foreach (tmp, wan_dns, next) {
+					foreach(domain, wan_domain, next_domain)
+						if (is_valid_domainname(domain))
+							fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
 #ifdef RTCONFIG_YANDEXDNS
-				if (yadns_mode != YADNS_DISABLED)
-					fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
+					if (yadns_mode != YADNS_DISABLED)
+						fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
 #endif
-			}
-
-			wan_xdomain = nvram_safe_get_r(strcat_r(prefix, "xdomain", tmp), wan_xdomain_buf, sizeof(wan_xdomain_buf));
-			foreach (tmp, wan_xdns, next) {
-				int new = (find_word(wan_dns, tmp) == NULL);
-				foreach (domain, wan_xdomain, next_domain) {
-					if (new || find_word(wan_domain, domain) == NULL)
-						fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
 				}
+
+				wan_xdomain = nvram_safe_get_r(strcat_r(prefix, "xdomain", tmp), wan_xdomain_buf, sizeof(wan_xdomain_buf));
+				foreach (tmp, wan_xdns, next) {
+					int new = (find_word(wan_dns, tmp) == NULL);
+					foreach (domain, wan_xdomain, next_domain) {
+						if ((new || find_word(wan_domain, domain) == NULL) && is_valid_domainname(domain))
+							fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
+					}
 #ifdef RTCONFIG_YANDEXDNS
-				if (yadns_mode != YADNS_DISABLED && new)
-					fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
+					if (yadns_mode != YADNS_DISABLED && new)
+						fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
 #endif
+				}
 			}
 		}
 
@@ -2700,11 +2967,13 @@ int update_resolvconf(void)
 
 			foreach(tmp, (*wan_dns ? wan_dns : wan_xdns), next) {
 				fprintf(fp, "nameserver %s\n", tmp);
-				fprintf(fp_servers, "server=%s\n", tmp);
+				if (!skip_wan_domain) {
+					fprintf(fp_servers, "server=%s\n", tmp);
 #ifdef RTCONFIG_YANDEXDNS
-				if (yadns_mode != YADNS_DISABLED)
-					fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
+					if (yadns_mode != YADNS_DISABLED)
+						fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
 #endif
+				}
 			}
 		}
 #endif
@@ -2771,8 +3040,10 @@ NOIP:
 		foreach(tmp, wan_dns, next) {
 			if (inet_pton(AF_INET6, tmp, &addr) <= 0)
 				continue;
-			foreach(domain, wan_domain, next_domain)
-				fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
+			if (!skip_wan_domain)
+				foreach(domain, wan_domain, next_domain)
+					if (is_valid_domainname(domain))
+						fprintf(fp_servers, "server=/%s/%s\n", domain, tmp);
 #ifdef RTCONFIG_YANDEXDNS
 			if (yadns_mode != YADNS_DISABLED) {
 				fprintf(fp_servers, "server=/%s/%s\n", "local", tmp);
@@ -3469,7 +3740,8 @@ wan_up(const char *pwan_ifname)
 				snprintf(dns, sizeof(dns), "%s", nvram_safe_get(strcat_r(prefix_x, "dns", tmp)));
 				foreach(word, dns, next) {
 					if ((inet_addr(word) != inet_addr(gateway)) &&
-					    (inet_addr(word) & mask) != (addr & mask))
+					    (inet_addr(word) & mask) != (addr & mask) &&
+					    wan_dns_route_allowed(word, wan_ifname))
 						route_add(wan_ifname, 2, word, gateway, "255.255.255.255");
 				}
 			}
@@ -3586,7 +3858,8 @@ wan_up(const char *pwan_ifname)
 			(inet_addr(word) & mask) != (addr & mask) && 
 			((inet_addr(word) & inet_addr(nvram_safe_get("lan_netmask")))
 				!= (inet_addr(nvram_safe_get("lan_ipaddr")) & inet_addr(nvram_safe_get("lan_netmask")))) &&
-			!chk_inlan(word)
+			!chk_inlan(word) &&
+			wan_dns_route_allowed(word, wan_ifname)
 		)
 			route_add(wan_ifname, is_private_dns?0:2, word, gateway, "255.255.255.255");
 	}
@@ -4563,15 +4836,14 @@ start_wan(void)
 #endif
 
 	/* Create links */
-	mkdir("/tmp/ppp", 0777);
-	mkdir("/tmp/ppp/peers", 0777);
+	mkdir("/tmp/ppp", 0755);
+	mkdir("/tmp/ppp/peers", 0755);
 	symlink("/sbin/rc", "/tmp/ppp/ip-up");
 	symlink("/sbin/rc", "/tmp/ppp/ip-down");
 	symlink("/sbin/rc", "/tmp/ppp/ip-pre-up");
 #ifdef RTCONFIG_IPV6
 	symlink("/sbin/rc", "/tmp/ppp/ipv6-up");
 	symlink("/sbin/rc", "/tmp/ppp/ipv6-down");
-	symlink("/sbin/rc", "/tmp/dhcp6c");
 #endif
 	symlink("/sbin/rc", "/tmp/ppp/auth-fail");
 #ifdef RTCONFIG_VPNC
@@ -4588,11 +4860,6 @@ start_wan(void)
 	symlink("/sbin/rc", "/etc/openvpn/ovpnc-route-up");
 	symlink("/sbin/rc", "/etc/openvpn/ovpnc-route-pre-down");
 #endif
-#endif
-	symlink("/sbin/rc", "/tmp/udhcpc_wan");
-	symlink("/sbin/rc", "/tmp/zcip");
-#ifdef RTCONFIG_EAPOL
-	symlink("/sbin/rc", "/tmp/wpa_cli");
 #endif
 //	symlink("/dev/null", "/tmp/ppp/connect-errors");
 
@@ -4738,18 +5005,12 @@ stop_wan(void)
 #endif
 
 	/* Remove dynamically created links */
-#ifdef RTCONFIG_EAPOL
-	unlink("/tmp/wpa_cli");
-#endif
-	unlink("/tmp/udhcpc_wan");
-	unlink("/tmp/zcip");
 	unlink("/tmp/ppp/ip-up");
 	unlink("/tmp/ppp/ip-down");
 	unlink("/tmp/ppp/ip-pre-up");
 #ifdef RTCONFIG_IPV6
 	unlink("/tmp/ppp/ipv6-up");
 	unlink("/tmp/ppp/ipv6-down");
-	unlink("/tmp/dhcp6c");
 #endif
 	unlink("/tmp/ppp/auth-fail");
 #ifdef RTCONFIG_VPNC
@@ -4758,7 +5019,6 @@ stop_wan(void)
 	unlink("/tmp/ppp/vpnc-ip-pre-up");
 	unlink("/tmp/ppp/vpnc-auth-fail");
 #endif
-	rmdir("/tmp/ppp");
 
 #ifdef RTCONFIG_BCM9
 	/* Clean up all ipct entry */

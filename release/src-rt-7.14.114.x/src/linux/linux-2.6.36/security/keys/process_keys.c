@@ -55,7 +55,7 @@ int install_user_keyrings(void)
 
 	kenter("%p{%u}", user, user->uid);
 
-	if (user->uid_keyring) {
+	if (user->uid_keyring && user->session_keyring) {
 		kleave(" = 0 [exist]");
 		return 0;
 	}
@@ -127,6 +127,9 @@ error:
 int install_thread_keyring_to_cred(struct cred *new)
 {
 	struct key *keyring;
+
+	if (new->thread_keyring)
+		return 0;
 
 	keyring = keyring_alloc("_tid", new->uid, new->gid, new,
 				KEY_ALLOC_QUOTA_OVERRUN, NULL);
@@ -629,7 +632,8 @@ try_again:
 		} else {
 			rka = cred->request_key_auth->payload.data;
 			key = rka->dest_keyring;
-			atomic_inc(&key->usage);
+			if (key)
+				atomic_inc(&key->usage);
 		}
 		up_read(&cred->request_key_auth->sem);
 		if (!key)

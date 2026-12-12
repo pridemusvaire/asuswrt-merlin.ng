@@ -53,10 +53,45 @@
 #include <linux/version.h>
 
 #include "data_arrays.h"
+
+static int websWriteJsonString(webs_t wp, const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+	int ret = websWrite(wp, "\"");
+
+	for (; *p; p++) {
+		switch (*p) {
+		case '"': ret += websWrite(wp, "\\\""); break;
+		case '\\': ret += websWrite(wp, "\\\\"); break;
+		case '/': ret += websWrite(wp, "\\/"); break;
+		case '<': ret += websWrite(wp, "\\u003c"); break;
+		case '>': ret += websWrite(wp, "\\u003e"); break;
+		case '&': ret += websWrite(wp, "\\u0026"); break;
+		case '\b': ret += websWrite(wp, "\\b"); break;
+		case '\f': ret += websWrite(wp, "\\f"); break;
+		case '\n': ret += websWrite(wp, "\\n"); break;
+		case '\r': ret += websWrite(wp, "\\r"); break;
+		case '\t': ret += websWrite(wp, "\\t"); break;
+		default:
+			if (*p < 0x20)
+				ret += websWrite(wp, "\\u%04x", *p);
+			else
+				ret += websWrite(wp, "%c", *p);
+		}
+	}
+
+	return ret + websWrite(wp, "\"");
+}
 #include "httpd.h"
 #include "iptraffic.h"
 
 #include <net/route.h>
+#ifdef RTCONFIG_STRONGSWAN
+#include <net/if.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <sys/time.h>
+#endif
 
 #ifdef RTCONFIG_BWDPI
 #define __USE_GNU
@@ -65,6 +100,10 @@
 #endif
 
 #include <json.h>
+
+#ifdef RTCONFIG_FRR
+#include "frr_web.h"
+#endif
 
 int
 ej_get_leases_array(int eid, webs_t wp, int argc, char_t **argv)
@@ -107,8 +146,13 @@ ej_get_leases_array(int eid, webs_t wp, int argc, char_t **argv)
 
 		} else if (inet_pton(AF_INET, ipaddr, &addr4) == 0)
 			continue;
+		if (!valid_dhcp_lease_fields(hwaddr, name))
+			continue;
 
-		ret += websWrite(wp, "[\"%d\", \"%s\", \"%s\", \"%s\"],\n", expires, hwaddr, ipaddr, name);
+		ret += websWrite(wp, "[\"%u\",", expires);
+		ret += websWriteJsonString(wp, hwaddr); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, ipaddr); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, name); ret += websWrite(wp, "],\n");
 	}
 	ret += websWrite(wp, "[]];\n");
 	fclose(fp);
@@ -123,6 +167,7 @@ int
 ej_ipv6_pinhole_array(int eid, webs_t wp, int argc, char_t **argv)
 {
 	FILE *fp;
+	char output_path[64];
 	char *ipt_argv[] = {"ip6tables", "-nxL", "UPNP", NULL};
 	char line[256], tmp[256];
 	char target[16], proto[16];
@@ -138,10 +183,16 @@ ej_ipv6_pinhole_array(int eid, webs_t wp, int argc, char_t **argv)
                 return ret;
         }
 
-	_eval(ipt_argv, ">/tmp/pinhole.log", 10, NULL);
+	if (httpd_create_tempfile(output_path, sizeof(output_path)) != 0) {
+		ret += websWrite(wp, "[];\n");
+		return ret;
+	}
+	snprintf(tmp, sizeof(tmp), ">%s", output_path);
+	_eval(ipt_argv, tmp, 10, NULL);
 
-	fp = fopen("/tmp/pinhole.log", "r");
+	fp = fopen(output_path, "r");
 	if (fp == NULL) {
+		unlink(output_path);
 		ret += websWrite(wp, "[];\n");
 		return ret;
 	}
@@ -187,14 +238,17 @@ ej_ipv6_pinhole_array(int eid, webs_t wp, int argc, char_t **argv)
 				sport = val + 5;
 		}
 
-		ret += websWrite(wp,
-			"[\"%s\", \"%s\", \"%s\", \"%s\", \"%s\"],\n",
-			src, sport, dst, dport, proto);
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, src); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, sport); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, dst); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, dport); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, proto); ret += websWrite(wp, "],\n");
 	}
 	ret += websWrite(wp, "[]];\n");
 
 	fclose(fp);
-	unlink("/tmp/pinhole.log");
+	unlink(output_path);
 
 	return ret;
 
@@ -207,7 +261,7 @@ int
 ej_get_upnp_array(int eid, webs_t wp, int argc, char_t **argv)
 {
 	FILE *fp;
-	char proto[4], eport[6], iaddr[sizeof("255.255.255.255")], iport[6], timestamp[15], desc[200], desc2[256];
+	char proto[4], eport[6], iaddr[sizeof("255.255.255.255")], iport[6], timestamp[15], desc[200];
 	int ret=0;
 	char line[256];
 
@@ -216,7 +270,7 @@ ej_get_upnp_array(int eid, webs_t wp, int argc, char_t **argv)
 
 	ret += websWrite(wp, "var upnparray = [");
 
-	fp = fopen("/tmp/upnp.leases", "r");
+	fp = fopen("/etc/upnp/upnp.leases", "r");
 	if (fp == NULL) {
 		ret += websWrite(wp, "[]];\n");
 		return ret;
@@ -235,11 +289,13 @@ ej_get_upnp_array(int eid, webs_t wp, int argc, char_t **argv)
 			"%199[^\n]",
 			proto, eport, iaddr, iport, timestamp, desc) < 5) continue;
 
-		if (str_escape_quotes(desc2, desc, sizeof(desc2)) == 0)
-			strlcpy(desc2, desc, sizeof(desc2));
-
-		ret += websWrite(wp, "[\"%s\", \"%s\", \"%s\", \"%s\", \"%s\", \"%s\"],\n",
-			proto, eport, iaddr, iport, timestamp, desc2);
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, proto); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, eport); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, iaddr); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, iport); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, timestamp); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, desc); ret += websWrite(wp, "],\n");
 	}
 
 	fclose(fp);
@@ -253,6 +309,7 @@ int
 ej_get_vserver_array(int eid, webs_t wp, int argc, char_t **argv)
 {
 	FILE *fp;
+	char output_path[64], redirect[80];
 	char *nat_argv[] = {"iptables", "-t", "nat", "-nxL", NULL};
 	char line[256], tmp[256];
 	char target[16], proto[16];
@@ -263,14 +320,20 @@ ej_get_vserver_array(int eid, webs_t wp, int argc, char_t **argv)
 	char chain[16];
 
 	/* dump nat table including VSERVER and VUPNP chains */
-	_eval(nat_argv, ">/tmp/vserver.log", 10, NULL);
+	if (httpd_create_tempfile(output_path, sizeof(output_path)) != 0) {
+		ret += websWrite(wp, "var vserverarray = [[]];\n");
+		return ret;
+	}
+	snprintf(redirect, sizeof(redirect), ">%s", output_path);
+	_eval(nat_argv, redirect, 10, NULL);
 
 	ret += websWrite(wp, "var vserverarray = [");
 
-	fp = fopen("/tmp/vserver.log", "r");
+	fp = fopen(output_path, "r");
 
 	if (fp == NULL) {
                 ret += websWrite(wp, "[]];\n");
+		unlink(output_path);
                 return ret;
         }
 
@@ -324,14 +387,17 @@ ej_get_vserver_array(int eid, webs_t wp, int argc, char_t **argv)
 			}
 		}
 
-		ret += websWrite(wp, "["
-			"\"%s\", "
-			"\"%s\", \"%s\", \"%s\", \"%s\", \"%s\", \"%s\"],\n",
-			src,
-			dst, proto, range, host, port ? : range, chain);
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, src); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, dst); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, proto); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, range); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, host); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, port ? : range); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, chain); ret += websWrite(wp, "],\n");
 	}
 	fclose(fp);
-	unlink("/tmp/vserver.log");
+	unlink(output_path);
 
         ret += websWrite(wp, "[]];\n");
 	return ret;
@@ -532,6 +598,274 @@ again:
 #endif
 
 
+#ifdef RTCONFIG_STRONGSWAN
+static int route_status_wait(int fd, const struct timeval *started)
+{
+	struct timeval now, timeout;
+	fd_set readers;
+	long remaining;
+	int result;
+
+	do {
+		gettimeofday(&now, NULL);
+		remaining = 1000000 - (now.tv_sec - started->tv_sec) * 1000000
+			- (now.tv_usec - started->tv_usec);
+		if (remaining <= 0 || remaining > 1000000 || fd >= FD_SETSIZE)
+			return 0;
+		timeout.tv_sec = remaining / 1000000;
+		timeout.tv_usec = remaining % 1000000;
+		FD_ZERO(&readers);
+		FD_SET(fd, &readers);
+		result = select(fd + 1, &readers, NULL, NULL, &timeout);
+	} while (result < 0 && errno == EINTR);
+	return result > 0;
+}
+
+static int ipsec_client_child_installed(char *status)
+{
+	char key[40], profile[4096], *field, *cursor, *name, *enabled;
+	char *line, *next, *child;
+	int unit, index;
+
+	for (unit = 1; unit <= 5; unit++) {
+		snprintf(key, sizeof(key), "ipsec_profile_client_%d", unit);
+		if (strlen(nvram_safe_get(key)) >= sizeof(profile))
+			continue;
+		strlcpy(profile, nvram_safe_get(key), sizeof(profile));
+		cursor = profile;
+		name = enabled = NULL;
+		for (index = 0; (field = strsep(&cursor, ">")) != NULL; index++) {
+			if (index == 1)
+				name = field;
+			if (index == 37)
+				enabled = field;
+		}
+		if (!name || !*name || !enabled || strcmp(enabled, "1"))
+			continue;
+		for (line = status; *line; line = next) {
+			next = strchr(line, '\n');
+			if (!next)
+				next = line + strlen(line);
+			else
+				next++;
+			while (line < next && isspace((unsigned char)*line))
+				line++;
+			if (strncmp(line, name, strlen(name)))
+				continue;
+			child = line + strlen(name);
+			if (*child != '{')
+				continue;
+			while (++child < next && isdigit((unsigned char)*child))
+				;
+			if (next - child >= 14 && !strncmp(child, "}:  INSTALLED,", 14))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static int ipsec_route_client_active(void)
+{
+	int pipes[2], nullfd, child_status, complete = 0;
+	pid_t child;
+	ssize_t count;
+	size_t used = 0;
+	char *status;
+	struct timeval started;
+	sigset_t blocked, previous;
+
+	if (!nvram_match("ipsec_client_enable", "1") || !pids("charon"))
+		return 0;
+	status = malloc(65536);
+	if (!status)
+		return 0;
+	if (pipe(pipes) < 0) {
+		free(status);
+		return 0;
+	}
+	gettimeofday(&started, NULL);
+	sigemptyset(&blocked);
+	sigaddset(&blocked, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &blocked, &previous);
+	child = fork();
+	if (child == 0) {
+		sigprocmask(SIG_SETMASK, &previous, NULL);
+		close(pipes[0]);
+		dup2(pipes[1], STDOUT_FILENO);
+		close(pipes[1]);
+		nullfd = open("/dev/null", O_RDWR);
+		if (nullfd >= 0) {
+			dup2(nullfd, STDIN_FILENO);
+			dup2(nullfd, STDERR_FILENO);
+			if (nullfd > STDERR_FILENO)
+				close(nullfd);
+		}
+		execl("/usr/lib/ipsec/stroke", "stroke", "status", (char *)NULL);
+		_exit(127);
+	}
+	close(pipes[1]);
+	if (child > 0) {
+		while (used < 65535 && route_status_wait(pipes[0], &started)) {
+			count = read(pipes[0], status + used, 65535 - used);
+			if (count == 0) {
+				complete = 1;
+				break;
+			}
+			if (count < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			used += count;
+		}
+		if (waitpid(child, &child_status, WNOHANG) == 0) {
+			kill(child, SIGKILL);
+			waitpid(child, &child_status, WNOHANG);
+		}
+	}
+	close(pipes[0]);
+	sigprocmask(SIG_SETMASK, &previous, NULL);
+	status[used] = '\0';
+	complete = complete && ipsec_client_child_installed(status);
+	free(status);
+	return complete;
+}
+
+/* Same LAN/WAN/MAN labels as ipv4_route_table_array() and INET6_displayroutes_array() */
+static const char *ipsec_route_dev_label(int family, const char *ifname)
+{
+	char tmp[100], prefix[] = "wanXXXXXXXXXX_";
+	int unit;
+
+	if (!*ifname)
+		return "";
+	if (nvram_match("lan_ifname", ifname))
+		return "LAN";
+	if (family == AF_INET) {
+		for (unit = WAN_UNIT_FIRST; unit < WAN_UNIT_MAX; unit++) {
+			snprintf(prefix, sizeof(prefix), "wan%d_", unit);
+			if (nvram_match(strcat_r(prefix, "pppoe_ifname", tmp), ifname))
+				return "WAN";
+			if (nvram_match(strcat_r(prefix, "ifname", tmp), ifname)) {
+				char *wan_proto = nvram_safe_get(strcat_r(prefix, "proto", tmp));
+				return (!strcmp(wan_proto, "dhcp") || !strcmp(wan_proto, "static")) ? "WAN" : "MAN";
+			}
+		}
+		return ifname;
+	}
+#ifdef RTCONFIG_IPV6
+	if (is_routing_enabled() && !strcmp(get_wan6face(), ifname))
+		return "WAN";
+#endif
+	return "";
+}
+
+static int ipsec_route_dump(int family, struct json_object *routes)
+{
+	struct {
+		struct nlmsghdr header;
+		struct rtmsg route;
+	} request;
+	struct sockaddr_nl address;
+	struct timeval started;
+	struct nlmsghdr *header;
+	struct rtmsg *route;
+	struct rtattr *attr;
+	struct json_object *entry;
+	union {
+		struct nlmsghdr alignment;
+		char data[16384];
+	} buffer;
+	char destination[INET6_ADDRSTRLEN], gateway[INET6_ADDRSTRLEN];
+	char source[INET6_ADDRSTRLEN], prefix[INET6_ADDRSTRLEN + 8], iface[IFNAMSIZ];
+	unsigned int table, metric, interface;
+	int fd, length, attrlen, remaining, complete = 0, bytes = 0;
+	int addrlen = family == AF_INET ? 4 : 16;
+
+	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (fd < 0)
+		return 0;
+	memset(&address, 0, sizeof(address));
+	address.nl_family = AF_NETLINK;
+	memset(&request, 0, sizeof(request));
+	request.header.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	request.header.nlmsg_type = RTM_GETROUTE;
+	request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	request.header.nlmsg_seq = 1;
+	request.route.rtm_family = family;
+	if (bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+	    sendto(fd, &request, request.header.nlmsg_len, 0,
+		(struct sockaddr *)&address, sizeof(address)) < 0)
+		goto finished;
+	gettimeofday(&started, NULL);
+	while (route_status_wait(fd, &started)) {
+		length = recv(fd, buffer.data, sizeof(buffer.data), MSG_TRUNC);
+		if (length <= 0 || length > sizeof(buffer.data) || (bytes += length) > 524288)
+			break;
+		remaining = length;
+		for (header = (struct nlmsghdr *)buffer.data; NLMSG_OK(header, remaining);
+		     header = NLMSG_NEXT(header, remaining)) {
+			if (header->nlmsg_seq != 1)
+				continue;
+			if (header->nlmsg_type == NLMSG_DONE) {
+				complete = 1;
+				goto finished;
+			}
+			if (header->nlmsg_type == NLMSG_ERROR)
+				goto finished;
+			if (header->nlmsg_type != RTM_NEWROUTE ||
+			    header->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg)))
+				continue;
+			route = NLMSG_DATA(header);
+			if (route->rtm_family != family || route->rtm_dst_len > addrlen * 8)
+				continue;
+			table = route->rtm_table;
+			metric = interface = 0;
+			strlcpy(destination, family == AF_INET ? "0.0.0.0" : "::", sizeof(destination));
+			gateway[0] = source[0] = iface[0] = '\0';
+			attrlen = RTM_PAYLOAD(header);
+			for (attr = RTM_RTA(route); RTA_OK(attr, attrlen); attr = RTA_NEXT(attr, attrlen)) {
+				if (RTA_PAYLOAD(attr) == sizeof(unsigned int)) {
+					if (attr->rta_type == RTA_TABLE)
+						memcpy(&table, RTA_DATA(attr), sizeof(table));
+					if (attr->rta_type == RTA_PRIORITY)
+						memcpy(&metric, RTA_DATA(attr), sizeof(metric));
+					if (attr->rta_type == RTA_OIF)
+						memcpy(&interface, RTA_DATA(attr), sizeof(interface));
+				}
+				if (RTA_PAYLOAD(attr) != addrlen)
+					continue;
+				if (attr->rta_type == RTA_DST)
+					inet_ntop(family, RTA_DATA(attr), destination, sizeof(destination));
+				if (attr->rta_type == RTA_GATEWAY)
+					inet_ntop(family, RTA_DATA(attr), gateway, sizeof(gateway));
+				if (attr->rta_type == RTA_PREFSRC)
+					inet_ntop(family, RTA_DATA(attr), source, sizeof(source));
+			}
+			if (table != 220 || attrlen)
+				continue;
+			if (interface)
+				if_indextoname(interface, iface);
+			snprintf(prefix, sizeof(prefix), "%s/%u", destination, route->rtm_dst_len);
+			entry = json_object_new_object();
+			json_object_object_add(entry, "prefix", json_object_new_string(prefix));
+			json_object_object_add(entry, "nexthop", json_object_new_string(gateway));
+			json_object_object_add(entry, "iface", json_object_new_string(iface));
+			json_object_object_add(entry, "dev", json_object_new_string(ipsec_route_dev_label(family, iface)));
+			json_object_object_add(entry, "source", json_object_new_string(source));
+			json_object_object_add(entry, "metric", json_object_new_int64(metric));
+			json_object_object_add(entry, "type", json_object_new_int(route->rtm_type));
+			json_object_object_add(entry, "protocol", json_object_new_int(route->rtm_protocol));
+			json_object_object_add(entry, "onlink", json_object_new_boolean(route->rtm_flags & RTNH_F_ONLINK));
+			json_object_array_add(routes, entry);
+		}
+	}
+finished:
+	close(fd);
+	return complete;
+}
+#endif
+
 int
 ej_get_route_array(int eid, webs_t wp, int argc, char_t **argv)
 {
@@ -549,10 +883,55 @@ ej_get_route_array(int eid, webs_t wp, int argc, char_t **argv)
 #endif
 
 	ret += websWrite(wp, "[]];\n");
+	ret += websWrite(wp, "var ipsec_route_active = false; var ipsec_route_v4 = []; var ipsec_route_v6 = [];\n");
+	ret += websWrite(wp, "var frr_ipsec_overlay_enabled = 0; var frr_ipsec_route_v4 = {}; var frr_ipsec_route_v6 = {};\n");
+#ifdef RTCONFIG_STRONGSWAN
+	if (ipsec_route_client_active()) {
+		struct json_object *routes4 = json_object_new_array();
+		struct json_object *routes6 = json_object_new_array();
+		int valid = ipsec_route_dump(AF_INET, routes4);
+#ifdef RTCONFIG_IPV6
+		if (get_ipv6_service() != IPV6_DISABLED)
+			valid = ipsec_route_dump(AF_INET6, routes6) && valid;
+#endif
+		if (valid) {
+			ret += websWrite(wp, "ipsec_route_active = true; ipsec_route_v4 = %s; ipsec_route_v6 = %s;\n",
+				json_object_to_json_string(routes4), json_object_to_json_string(routes6));
+#ifdef RTCONFIG_FRR
+			if (nvram_match("frr_enable", "1"))
+				ret += frr_write_ipsec_route_origin(wp);
+#endif
+		}
+		json_object_put(routes4);
+		json_object_put(routes6);
+	}
+#endif
 	return ret;
 }
 
 #ifdef RTCONFIG_IPV6
+static int append_joined_value(char *buffer, size_t buffer_size,
+			       const char *separator, const char *value)
+{
+	size_t used = strlen(buffer);
+	size_t separator_len = used ? strlen(separator) : 0;
+	size_t value_len = strlen(value);
+	size_t remaining;
+
+	if (used >= buffer_size)
+		return 0;
+	remaining = buffer_size - used;
+	if (separator_len >= remaining)
+		return 0;
+	remaining -= separator_len;
+	if (value_len >= remaining)
+		return 0;
+	if (separator_len)
+		memcpy(buffer + used, separator, separator_len);
+	memcpy(buffer + used + separator_len, value, value_len + 1);
+	return 1;
+}
+
 int
 ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 {
@@ -560,7 +939,7 @@ ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 	char buf[64+32+8192+1];
 	char *hostname, *macaddr, ipaddrs[8192+1];
 	char ipv6_dns_str[1024];
-	char *wan_type, *wan_dns, *p;
+	char *wan_type, *wan_dns;
 	int service, i, ret = 0;
 
 	ret += websWrite(wp, "var ipv6cfgarray = [");
@@ -597,8 +976,8 @@ ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 	ret += websWrite(wp, "[\"WAN IPv6 Gateway\",\"%s\"],",
 			 ipv6_gateway_address() ? : "");
 
-	ret += websWrite(wp, "[\"LAN IPv6 Address\",\"%s/%d\"],",
-			 nvram_safe_get("ipv6_rtr_addr"), nvram_get_int("ipv6_prefix_length"));
+	ret += websWrite(wp, "[\"LAN IPv6 Address\",\"%s\"],",
+			 getifaddr(nvram_safe_get("lan_ifname"), AF_INET6, GIF_PREFIXLEN) ? : "");
 
 	ret += websWrite(wp, "[\"LAN IPv6 Link-Local Address\",\"%s\"],",
 			 getifaddr(nvram_safe_get("lan_ifname"), AF_INET6, GIF_LINKLOCAL | GIF_PREFIXLEN) ? : "");
@@ -616,14 +995,14 @@ ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 		wan_dns = nvram_safe_get("ipv6_get_dns");
 	} else {
 		char nvname[sizeof("ipv6_dnsXXX")];
-		char *next = ipv6_dns_str;
 
 		ipv6_dns_str[0] = '\0';
 		for (i = 1; i <= 3; i++) {
 			snprintf(nvname, sizeof(nvname), "ipv6_dns%d", i);
 			wan_dns = nvram_safe_get(nvname);
-			if (*wan_dns)
-				next += sprintf(next, *ipv6_dns_str ? " %s" : "%s", wan_dns);
+			if (*wan_dns &&
+			    !append_joined_value(ipv6_dns_str, sizeof(ipv6_dns_str), " ", wan_dns))
+				break;
 		}
 		wan_dns = ipv6_dns_str;
 	}
@@ -637,6 +1016,8 @@ ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 	killall("dnsmasq", SIGUSR2);
 	usleep(100 * 1000);
 
+	if (httpd_ensure_temp_dir() != 0)
+		return ret;
 	get_ipv6_client_info();
 	get_ipv6_client_list();
 
@@ -659,15 +1040,17 @@ ej_lan_ipv6_network_array(int eid, webs_t wp, int argc, char_t **argv)
 			sprintf(hostname + 29, "...");
 
 		ipaddrs[0] = '\0';
-		p = ipaddrs;
 		while (ptr && *ptr) {
 			char *next = strsep(&ptr, ",\n");
-			if (next && *next)
-				p += snprintf(p, sizeof(ipaddrs) + ipaddrs - p, "%s%s", *ipaddrs ? ", " : "", next);
+			if (next && *next &&
+			    !append_joined_value(ipaddrs, sizeof(ipaddrs), ", ", next))
+				break;
 		}
 
-		ret += websWrite(wp, "[\"%s\", \"%s\", \"%s\"],",
-				 hostname, macaddr, ipaddrs);
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, hostname); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, macaddr); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, ipaddrs); ret += websWrite(wp, "],");
 	}
 	fclose(fp);
 
@@ -693,6 +1076,8 @@ ej_lan_ipv6_clients_array(int eid, webs_t wp, int argc, char_t **argv)
 	killall("dnsmasq", SIGUSR2);
 	usleep(100 * 1000);
 
+	if (httpd_ensure_temp_dir() != 0)
+		return ret;
 	get_ipv6_client_info();
 	get_ipv6_client_list();
 
@@ -726,7 +1111,11 @@ ej_lan_ipv6_clients_array(int eid, webs_t wp, int argc, char_t **argv)
 					addrbuf[len-1] = '0';
 					addrbuf[len-2] = '0';
 				}
-				ret += websWrite(wp, "ipv6clientarray[\"%s\"] = \"%s\";\n", addrbuf, hostname);
+				ret += websWrite(wp, "ipv6clientarray[");
+				ret += websWriteJsonString(wp, addrbuf);
+				ret += websWrite(wp, "] = ");
+				ret += websWriteJsonString(wp, hostname);
+				ret += websWrite(wp, ";\n");
 			}
 		}
 	}
@@ -801,7 +1190,7 @@ int ej_tcfilter_array(int eid, webs_t wp, int argc, char_t **argv) {
 int ej_tcclass_dump_array(int eid, webs_t wp, int argc, char_t **argv) {
 	FILE *fp;
 	int ret = 0;
-	char tmp[64];
+	char tmp[256], output_path[64];
 	int qos_type;
 	char wan_ifname[16];
 
@@ -817,36 +1206,46 @@ int ej_tcclass_dump_array(int eid, webs_t wp, int argc, char_t **argv) {
 	}
 
 	if (qos_type == 0 || qos_type == 1 || qos_type == 3) {	// Traditional, Adaptive or Geforce Now
-		system("tc -s class show dev br0 > /tmp/tcclass.txt");
-		system("tc -s class show dev imq0 >> /tmp/tcclass.txt");
+		if (httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+			snprintf(tmp, sizeof(tmp), "tc -s class show dev br0 > %s", output_path);
+			system(tmp);
+			snprintf(tmp, sizeof(tmp), "tc -s class show dev imq0 >> %s", output_path);
+			system(tmp);
 
-		ret += websWrite(wp, "var tcdata_lan_array = [\n");
+			ret += websWrite(wp, "var tcdata_lan_array = [\n");
 
-		fp = fopen("/tmp/tcclass.txt","r");
-		if (fp) {
-			ret += tcclass_dump(fp, wp);
-			fclose(fp);
+			fp = fopen(output_path, "r");
+			if (fp) {
+				ret += tcclass_dump(fp, wp);
+				fclose(fp);
+			} else {
+				ret += websWrite(wp, "[]];\n");
+			}
+			unlink(output_path);
 		} else {
-			ret += websWrite(wp, "[]];\n");
+			ret += websWrite(wp, "var tcdata_lan_array = [[]];\n");
 		}
-		unlink("/tmp/tcclass.txt");
 
 	}
 
 	if (qos_type != 2) {	// Must not be BW Limiter
-		snprintf(tmp, sizeof(tmp), "tc -s class show dev %s > /tmp/tcclass.txt", wan_ifname);
-		system(tmp);
+		if (httpd_create_tempfile(output_path, sizeof(output_path)) == 0) {
+			snprintf(tmp, sizeof(tmp), "tc -s class show dev %s > %s", wan_ifname, output_path);
+			system(tmp);
 
-	        ret += websWrite(wp, "var tcdata_wan_array = [\n");
+			ret += websWrite(wp, "var tcdata_wan_array = [\n");
 
-	        fp = fopen("/tmp/tcclass.txt","r");
-	        if (fp) {
-	                ret += tcclass_dump(fp, wp);
-			fclose(fp);
+			fp = fopen(output_path, "r");
+			if (fp) {
+				ret += tcclass_dump(fp, wp);
+				fclose(fp);
+			} else {
+				ret += websWrite(wp, "[]];\n");
+			}
+			unlink(output_path);
 		} else {
-			ret += websWrite(wp, "[]];\n");
+			ret += websWrite(wp, "var tcdata_wan_array = [[]];\n");
 	        }
-		unlink("/tmp/tcclass.txt");
 	}
 
 	return ret;
@@ -888,7 +1287,9 @@ int tcclass_dump(FILE *fp, webs_t wp) {
 				break;
 			case 2: // Rates
 				if (sscanf(buf, " rate %15s %15s backlog %*s", ratebps, ratepps) == 2) {
-					ret += websWrite(wp, " \"%s\", \"%s\"],\n", ratebps, ratepps);
+					ret += websWrite(wp, " ");
+					ret += websWriteJsonString(wp, ratebps); ret += websWrite(wp, ", ");
+					ret += websWriteJsonString(wp, ratepps); ret += websWrite(wp, "],\n");
 					stage = 0;
 				}
 				break;
@@ -1181,18 +1582,25 @@ void ctvbuf(FILE *f) {
 
 int ej_connlist_array(int eid, webs_t wp, int argc, char **argv) {
 	FILE *fp;
-	char line[100];
+	char output_path[64], redirect[128];
+	char line[256];
 	int firstline = 1;
-	char proto[6], address[16], dest[16], state[15], port1[6], port2[6];
-	int ret = 0;
+	char proto[6], address[48], dest[48], state[15], port1[6], port2[6];
+	int ret = 0, parsed;
 
 	ret += websWrite(wp, "var connarray = [");
 
-	system("/usr/sbin/netstat-nat -r state -xn > /tmp/connect.log 2>&1");
+	if (httpd_create_tempfile(output_path, sizeof(output_path)) != 0) {
+		ret += websWrite(wp, "[]];\n");
+		return ret;
+	}
+	snprintf(redirect, sizeof(redirect), "/usr/sbin/netstat-nat -r state -xn > %s 2>&1", output_path);
+	system(redirect);
 
-	fp = fopen("/tmp/connect.log", "r");
+	fp = fopen(output_path, "r");
 	if (fp == NULL) {
-		websWrite(wp, "[]];\n");
+		unlink(output_path);
+		ret += websWrite(wp, "[]];\n");
 		return ret;
 	}
 
@@ -1221,13 +1629,70 @@ int ej_connlist_array(int eid, webs_t wp, int argc, char **argv) {
 			    proto, address, port1, dest, port2, state) != 6) continue;
 		}
 
-		ret += websWrite(wp, "[\"%s\", \"%s\", \"%s\", \"%s\", \"%s\", \"%s\"],\n",
-		                      proto, address, port1, dest, port2, state);
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, proto); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, address); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, port1); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, dest); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, port2); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, state); ret += websWrite(wp, "],\n");
 	}
 	fclose(fp);
-	unlink("/tmp/connect.log");
+	unlink(output_path);
 
 	ret += websWrite(wp, "[]];\n");
+
+#ifdef RTCONFIG_IPV6
+	ret += websWrite(wp, "var connarray_route = [");
+
+	if (httpd_create_tempfile(output_path, sizeof(output_path)) != 0) {
+		ret += websWrite(wp, "[]];\n");
+		return ret;
+	}
+	snprintf(redirect, sizeof(redirect), "/usr/sbin/netstat-nat -Rno -X50 > %s 2>&1", output_path);
+	system(redirect);
+
+	fp = fopen(output_path, "r");
+	if (fp == NULL) {
+		unlink(output_path);
+		ret += websWrite(wp, "[]];\n");
+		return ret;
+	}
+
+	while (fgets(line, sizeof(line), fp)) {
+		if (strncmp(line,"udp",3) && strncmp(line,"tcp",3))
+			continue;
+
+		// Clear it as it might be absent
+		state[0] = '\0';
+
+		// Try IPv6 format (brackets present)
+		if (strchr(line, '[')) {
+			parsed = sscanf(line,
+			         "%3s "
+			         "[%47[^]]]:%5[0-9] "
+			         "[%47[^]]]:%5[0-9]"
+			         "%14s%*[ \t]",
+			         proto, address, port1, dest, port2, state);
+		} else {
+			continue;
+		}
+		// 5 + optional state
+		if (parsed < 5) continue;
+
+		ret += websWrite(wp, "[");
+		ret += websWriteJsonString(wp, proto); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, address); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, port1); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, dest); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, port2); ret += websWrite(wp, ",");
+		ret += websWriteJsonString(wp, state); ret += websWrite(wp, "],\n");
+	}
+	fclose(fp);
+	unlink(output_path);
+
+	ret += websWrite(wp, "[]];\n");
+#endif
 
 	return ret;
 }
