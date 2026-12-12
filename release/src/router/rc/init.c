@@ -85,6 +85,30 @@
 #define SHELL "/bin/sh"
 #define LOGIN "/bin/login"
 
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+#define HTTPD_UPGRADE_DIRECTORY "/tmp/httpd-upgrade"
+
+static int httpd_upgrade_dir_prepare(void)
+{
+	int fd, result = 0;
+	struct stat st, path;
+
+	if (mkdir(HTTPD_UPGRADE_DIRECTORY, 0700) < 0 && errno != EEXIST)
+		return 0;
+	fd = open(HTTPD_UPGRADE_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 &&
+	    fchmod(fd, 0700) == 0 && fstat(fd, &st) == 0 &&
+	    (st.st_mode & 07777) == 0700 &&
+	    lstat(HTTPD_UPGRADE_DIRECTORY, &path) == 0 &&
+	    S_ISDIR(path.st_mode) && path.st_dev == st.st_dev && path.st_ino == st.st_ino)
+		result = 1;
+	close(fd);
+	return result;
+}
+#endif
+
 static int rc_firewall_rules_dir_prepare(void)
 {
 	struct stat parent, st;
@@ -19832,6 +19856,14 @@ static void sysinit(void)
 	chmod("/tmp", 01777);
 	if (!watchdog_heartbeat_dir_prepare())
 		_dprintf("Unable to secure watchdog heartbeat directory\n");
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (!httpd_upgrade_dir_prepare())
+		_dprintf("Unable to secure firmware upgrade directory\n");
+#endif
+	if (f_write("/tmp/detect_wrong.log", NULL, 0, 0, 0600) < 0)
+		_dprintf("Unable to reserve WAN detection log\n");
+	if (f_write("/tmp/usb.log", NULL, 0, 0, 0600) < 0)
+		_dprintf("Unable to reserve modem log\n");
 	if (!rc_firewall_rules_dir_prepare())
 		_dprintf("Unable to secure firewall rules directory\n");
 	if (!rc_qos_workdir_prepare())
@@ -19874,6 +19906,7 @@ static void sysinit(void)
 
 #ifdef RTCONFIG_VAR_NVRAM
 	var_nvram_init();
+	chmod("/tmp/var/nvram", 0700);
 #endif
 
 #ifdef RTCONFIG_WLMODULE_MT7663E_AP

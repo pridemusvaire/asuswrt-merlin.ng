@@ -44,6 +44,7 @@
 #include <stdarg.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <mntent.h>
 #if !defined(__GLIBC__) && !defined(__UCLIBC__) && !defined(MUSL_LIBC)/* musl */
 #include <netinet/if_ether.h>		//have to in front of <linux/ethtool.h> and <linux/mii.h> to avoid redefinition of 'struct ethhdr'
 #endif
@@ -358,7 +359,23 @@ extern void replace_productid(char *GET_PID_STR, char *RP_PID_STR, int len);
 #endif
 
 #ifdef RTCONFIG_CAPTCHA
-extern void do_captcha_file(char *url, FILE *stream);
+extern void captcha(unsigned char im[70 * 200], unsigned char text[6]);
+extern void makegif(unsigned char im[70 * 200], unsigned char gif[GIFSIZE]);
+extern char cur_captcha[6];
+
+static void do_captcha_file_memory(char *url, FILE *stream)
+{
+	unsigned char image[70 * 200];
+	unsigned char text[6];
+	unsigned char gif[GIFSIZE];
+
+	(void)url;
+	captcha(image, text);
+	memcpy(cur_captcha, text, sizeof(cur_captcha));
+	makegif(image, gif);
+	if (fwrite(gif, 1, sizeof(gif), stream) != sizeof(gif) || fflush(stream) != 0)
+		_dprintf("%s: failed to write CAPTCHA response\n", __FUNCTION__);
+}
 #endif
 
 #if defined(CONFIG_BCMWL5)
@@ -478,7 +495,6 @@ extern int skip_auth;
 extern time_t login_timestamp; // the timestamp of the logined ip
 extern time_t login_dt;
 extern int login_error_status;
-extern char cloud_file[256];
 unsigned int chpass_login_try=0;
 
 #ifdef RTCONFIG_LACP
@@ -532,7 +548,7 @@ int get_fronthaul_network_capability_val();
 #define FB_FILE_WEB "/tmp/xdslissuestracking_web"
 
 /* networkmap CACHE FILE */
-#define NMP_CACHE_FILE	"/tmp/nmp_cache.js"
+#define NMP_CACHE_FILE	"/tmp/httpd/nmp_cache.js"
 /* DEBUG DEFINE */
 #define CLIENT_DEBUG	"/tmp/CLIENT_DEBUG"
 /* DEBUG FUNCTION */
@@ -964,6 +980,38 @@ void websRedirect_iframe(webs_t wp, char_t *url)
 }
 //2008.08 magic}
 
+#define SYSCMD_LOG_FILE "/tmp/httpd/syscmd.log"
+
+static int syscmd_log_open(void)
+{
+	struct stat st;
+	int fd, created = 0;
+
+	if (geteuid() != 0 || httpd_ensure_temp_dir() != 0)
+		return -1;
+
+	fd = open(SYSCMD_LOG_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd >= 0)
+		created = 1;
+	else if (errno == EEXIST)
+		fd = open(SYSCMD_LOG_FILE, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return -1;
+
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || (st.st_mode & 0777) != 0600 ||
+	    (created && fchmod(fd, 0600) != 0)) {
+		int saved_errno = errno ? errno : EPERM;
+		close(fd);
+		if (created)
+			unlink(SYSCMD_LOG_FILE);
+		errno = saved_errno;
+		return -1;
+	}
+
+	return fd;
+}
+
 void sys_script(char *name)
 {
 
@@ -974,16 +1022,26 @@ void sys_script(char *name)
      //handle special scirpt first
      if (strcmp(name,"syscmd.sh")==0)
      {
+	   int fd = syscmd_log_open();
+	   if (fd < 0) {
+		_dprintf("[httpd] Unable to open private Network Tools log\n");
+		return;
+	   }
+
 	   if (strcmp(SystemCmd, "")!=0)
 	   {
-		char CMD[256];
-		snprintf(CMD, sizeof(CMD), "%s > /tmp/syscmd.log 2>&1 && echo 'XU6J03M6' >> /tmp/syscmd.log &\n", SystemCmd);
+		char CMD[PATH_MAX + 512];
+		close(fd);
+		snprintf(CMD, sizeof(CMD), "%s > '%s' 2>&1 && echo 'XU6J03M6' >> '%s' &\n",
+			SystemCmd, SYSCMD_LOG_FILE, SYSCMD_LOG_FILE);
 		system(CMD);
 		strlcpy(SystemCmd, "", sizeof(SystemCmd)); // decrease loading time.
 	   }
 	   else
 	   {
-	   	f_write_string("/tmp/syscmd.log", "", 0, 0);
+		if (ftruncate(fd, 0) != 0)
+			_dprintf("[httpd] Unable to clear private Network Tools log\n");
+		close(fd);
 	   }
      }
 //#ifdef U2EC
@@ -1154,7 +1212,7 @@ char *wl_nband_to_wlx(char *nv_name, char *wl_name, size_t len){
  * <% nvram_get("undefined"); %> produces ""
  */
 static int
-ej_nvram_get(int eid, webs_t wp, int argc, char_t **argv)
+ej_nvram_get_impl(int eid, webs_t wp, int argc, char_t **argv, int escape_backslash)
 {
 	char *name, *c;
 	int ret = 0;
@@ -1194,10 +1252,12 @@ ej_nvram_get(int eid, webs_t wp, int argc, char_t **argv)
 
 	for (; *c; c++) {
 		if (isprint(*c) &&
-		    *c != '"' && *c != '&' && *c != '<' && *c != '>' && *c != '\\')
+		    *c != '"' && *c != '\'' && *c != '&' && *c != '<' && *c != '>' && *c != '\\')
 			ret += websWrite(wp, "%c", *c);
+		else if (*c == '\'')
+			ret += websWrite(wp, "&#39;");
 		else if(*c == '\\'){
-			if(from_app != 0)
+			if(escape_backslash || from_app != 0)
 				ret += websWrite(wp, "\\\\");
 			else
 				ret += websWrite(wp, "%c", *c);
@@ -1207,6 +1267,18 @@ ej_nvram_get(int eid, webs_t wp, int argc, char_t **argv)
 	}
 
 	return ret;
+}
+
+static int
+ej_nvram_get(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return ej_nvram_get_impl(eid, wp, argc, argv, 0);
+}
+
+static int
+ej_nvram_get_js(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return ej_nvram_get_impl(eid, wp, argc, argv, 1);
 }
 
 
@@ -1792,6 +1864,91 @@ ej_nvram_char_to_ascii(int eid, webs_t wp, int argc, char_t **argv)
 	return ret;
 }
 
+static struct json_object *filter_client_json_text(struct json_object *value)
+{
+	const char *input = "";
+	char *filtered;
+	size_t length, i;
+	struct json_object *result;
+
+	if (value && json_object_get_type(value) == json_type_string)
+		input = json_object_get_string(value);
+	length = strlen(input);
+	filtered = malloc(length + 1);
+	if (filtered == NULL)
+		return json_object_new_string("");
+
+	for (i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)input[i];
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		    c == ' ' || c == '-' || c == '_' || c == '(' || c == ')')
+			filtered[i] = c;
+		else
+			filtered[i] = ' ';
+	}
+	filtered[length] = '\0';
+	result = json_object_new_string(filtered);
+	free(filtered);
+	if (result == NULL)
+		return json_object_new_string("");
+	return result;
+}
+
+static void copy_client_json_text(char *dst, size_t dst_size,
+	const unsigned char *src, size_t src_size)
+{
+	size_t i;
+	unsigned char c;
+
+	if (dst_size == 0)
+		return;
+	for (i = 0; i < src_size && i < dst_size - 1 && src[i] != '\0'; i++) {
+		c = src[i];
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_' ||
+		    c == '(' || c == ')' || c == '.' || c == ':')
+			dst[i] = c;
+		else
+			dst[i] = ' ';
+	}
+	dst[i] = '\0';
+}
+
+static int get_client_info_shm(key_t shmkey)
+{
+	int shmid;
+	struct shmid_ds info;
+	int mode = (shmkey == (key_t)SHMKEY_LAN) ? 0600 : 0666;
+
+	shmid = shmget(shmkey, sizeof(CLIENT_DETAIL_INFO_TABLE), mode | IPC_CREAT);
+	if (shmid < 0)
+		return -1;
+	if (shmkey != (key_t)SHMKEY_LAN)
+		return shmid;
+	if (shmctl(shmid, IPC_STAT, &info) < 0)
+		return -1;
+	if ((info.shm_perm.mode & 0777) != 0600) {
+		info.shm_perm.mode = (info.shm_perm.mode & ~0777) | 0600;
+		if (shmctl(shmid, IPC_SET, &info) < 0)
+			return -1;
+	}
+	return shmid;
+}
+
+static void filter_client_json_field(struct json_object *client, const char *field)
+{
+	struct json_object *value = NULL;
+	struct json_object *filtered;
+
+	if (client && json_object_get_type(client) == json_type_object &&
+	    json_object_object_get_ex(client, field, &value) && value &&
+	    json_object_get_type(value) == json_type_string) {
+		filtered = filter_client_json_text(value);
+		if (filtered)
+			json_object_object_add(client, field, filtered);
+	}
+}
+
 static int
 ej_get_clientlist_from_json_database(int eid, webs_t wp, int argc, char_t **argv)
 {
@@ -1922,14 +2079,19 @@ ej_get_clientlist_from_json_database(int eid, webs_t wp, int argc, char_t **argv
 		}
 	}
 
+	json_object_object_foreach(clients, filter_key, filter_val) {
+		filter_client_json_field(filter_val, "name");
+		filter_client_json_field(filter_val, "nickName");
+		filter_client_json_field(filter_val, "vendor");
+	}
+
 	json_object_object_add(clients, "maclist", macArray);
 	json_object_object_add(clients, "ClientAPILevel", json_object_new_string(CLIENTAPILEVEL));
 	ret = websWrite(wp, "%s", json_object_to_json_string(clients));
 
 	if(customList)
 		json_object_put(customList);
-	if(new_never_online_client)
-		json_object_put(new_never_online_client);
+	/* new_never_online_client objects are owned by clients once added. */
 #ifdef RTCONFIG_AMAS
 	if(amasList)
 		json_object_put(amasList);
@@ -1962,10 +2124,10 @@ ej_get_all_basic_clientlist(int eid, webs_t wp, int argc, char_t **argv)
 		macArray_tmp = json_object_new_array();
 		json_object_array_add(macArray_tmp, json_object_new_string(key));
 		if(customList_status && json_object_object_get_ex(customList, key, &custom_attr_get) && json_object_object_get_ex(custom_attr_get, "name", &custom_client_name)){
-			json_object_array_add(macArray_tmp, custom_client_name);
+			json_object_array_add(macArray_tmp, filter_client_json_text(custom_client_name));
 		}else{
 			json_object_object_get_ex(val, "name", &client_name);
-			json_object_array_add(macArray_tmp, client_name);
+			json_object_array_add(macArray_tmp, filter_client_json_text(client_name));
 		}
 		json_object_array_add(clients_array_obj, macArray_tmp);
 	}
@@ -2304,11 +2466,11 @@ const char *syslog_msg_filter[] = {
 };
 #endif
 
-static int dump_file_filter(webs_t wp, char *filename, const char **filter)
+static int dump_file_filter_mode(webs_t wp, char *filename, const char **filter, int escape_html)
 {
 	FILE *fp;
 	char buf[MAX_LINE_SIZE];
-	int ret, len;
+	int ret, len, offset, start;
 
 	fp = fopen(filename, "r");
 	if (fp == NULL)
@@ -2326,11 +2488,35 @@ static int dump_file_filter(webs_t wp, char *filename, const char **filter)
 				continue;
 		}
 		len = strlen(buf);
-		ret += websWriteData(wp, buf, len);
+		if (!escape_html) {
+			ret += websWriteData(wp, buf, len);
+			continue;
+		}
+		start = 0;
+		for (offset = 0; offset < len; offset++) {
+			const char *entity;
+			switch (buf[offset]) {
+			case '&': entity = "&amp;"; break;
+			case '<': entity = "&lt;"; break;
+			case '>': entity = "&gt;"; break;
+			case '"': entity = "&quot;"; break;
+			case '\'': entity = "&#39;"; break;
+			default: continue;
+			}
+			ret += websWriteData(wp, buf + start, offset - start);
+			ret += websWrite(wp, "%s", entity);
+			start = offset + 1;
+		}
+		ret += websWriteData(wp, buf + start, len - start);
 	}
 	fclose(fp);
 
 	return ret;
+}
+
+static int dump_file_filter(webs_t wp, char *filename, const char **filter)
+{
+	return dump_file_filter_mode(wp, filename, filter, 0);
 }
 
 static int dump_file(webs_t wp, char *filename)
@@ -2340,8 +2526,20 @@ static int dump_file(webs_t wp, char *filename)
 
 extern int wl_wps_info(int eid, webs_t wp, int argc, char_t **argv, int unit);
 
+static int ej_dump_impl(int eid, webs_t wp, int argc, char_t **argv, int escape_html);
+
+static int ej_dump(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return ej_dump_impl(eid, wp, argc, argv, 0);
+}
+
+static int ej_dump_html(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return ej_dump_impl(eid, wp, argc, argv, 1);
+}
+
 static int
-ej_dump(int eid, webs_t wp, int argc, char_t **argv)
+ej_dump_impl(int eid, webs_t wp, int argc, char_t **argv, int escape_html)
 {
 //	FILE *fp;
 //	char buf[MAX_LINE_SIZE];
@@ -2351,6 +2549,13 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 
 	if (ejArgs(argc, argv, "%s %s", &file, &script) < 2) {
 		websError(wp, 400, "Insufficient args\n");
+		return -1;
+	}
+
+	if (escape_html && strcmp(file, "ipsec.log") && strcmp(file, "syslog.log") &&
+	    strcmp(file, "syscmd.log") && strcmp(file, "cloudsync.log") &&
+	    strcmp(file, "clouddisk.log") && strcmp(file, "connect.log")) {
+		websError(wp, 400, "Unsupported HTML log\n");
 		return -1;
 	}
 
@@ -2388,25 +2593,35 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 	}
 	ret = 0;
 	strlcpy(path, get_logfile_path(), sizeof(path));
-	if (strcmp(file, "syslog.log")==0)
+	if (strcmp(file, "syscmd.log")==0) {
+		int fd = syscmd_log_open();
+		if (fd < 0) {
+			websError(wp, 500, "Unable to open Network Tools log\n");
+			return -1;
+		}
+		close(fd);
+		strlcpy(filename, SYSCMD_LOG_FILE, sizeof(filename));
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
+	}
+	else if (strcmp(file, "syslog.log")==0)
 	{
 		snprintf(filename, sizeof(filename), "%s/%s-1", path, file);
-		ret += dump_file_filter(wp, filename, syslog_msg_filter);
+		ret += dump_file_filter_mode(wp, filename, syslog_msg_filter, escape_html);
 		snprintf(filename, sizeof(filename), "%s/%s", path, file);
-		ret += dump_file_filter(wp, filename, syslog_msg_filter);
+		ret += dump_file_filter_mode(wp, filename, syslog_msg_filter, escape_html);
 	}
 //#ifdef RTCONFIG_CLOUDSYNC
 	else if(!strcmp(file, "cloudsync.log")){
 		snprintf(filename, sizeof(filename), "/tmp/smartsync/.logs/system.log");
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 		snprintf(filename, sizeof(filename), "/tmp/%s", file);
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 	}
 	else if(!strcmp(file, "clouddisk.log")){
 		snprintf(filename, sizeof(filename), "/tmp/lighttpd/syslog.log");
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 		snprintf(filename, sizeof(filename), "/tmp/%s", file);
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 	}
 //#endif
 #ifdef RTCONFIG_OPENVPN
@@ -2414,7 +2629,7 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 		int unit = nvram_get_int("vpn_server_unit");
 		parse_openvpn_status(unit);
 		snprintf(filename, sizeof(filename), "/etc/openvpn/server%d/client_status", unit);
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, 1);
 	}
 #endif
 #ifdef RTCONFIG_PUSH_EMAIL
@@ -2506,16 +2721,21 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 #ifdef RTCONFIG_IPSEC
 	else if (strcmp(file, "ipsec.log")==0) {
 		strlcpy(filename, FILE_PATH_IPSEC_LOG, sizeof(filename));
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 	}
 #endif
 	else if (strcmp(file, "connect.log")==0) {
-		snprintf(filename, sizeof(filename), "/tmp/%s", file);
-		system("/usr/sbin/netstat-nat -r state -xn > /tmp/connect.log 2>&1");
-		ret += dump_file(wp, filename);
+		char command[PATH_MAX + 128];
+		if (httpd_create_tempfile(filename, sizeof(filename)) != 0) {
+			websError(wp, 500, "Unable to create connection log\n");
+			return -1;
+		}
+		snprintf(command, sizeof(command), "/usr/sbin/netstat-nat -r state -xn > %s 2>&1", filename);
+		system(command);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
+		unlink(filename);
 	}
-	else if ( strcmp(file, "syscmd.log")==0
-		|| strcmp(file, "pptp_connected")==0
+	else if ( strcmp(file, "pptp_connected")==0
 		|| strcmp(file, "release_note0.txt")==0
 		|| strcmp(file, "release_note1.txt")==0
 		|| strcmp(file, "release_note.txt")==0
@@ -2527,7 +2747,7 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 #endif
 	){
 		snprintf(filename, sizeof(filename), "/tmp/%s", file);
-		ret += dump_file(wp, filename);
+		ret += dump_file_filter_mode(wp, filename, NULL, escape_html);
 	}
 #ifdef RTCONFIG_WIREGUARD
 	else if (strcmp(file, "wgc.log") == 0) {
@@ -2829,25 +3049,57 @@ ej_vpn_client_get_parameter(int eid, webs_t wp, int argc, char_t **argv)
 	return (websWrite(wp,"%s",""));
 }
 
+static void ovpn_write_js_string(webs_t wp, const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+
+	websWrite(wp, "\"");
+	while (*p) {
+		if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+			websWrite(wp, p[2] == 0xa8 ? "\\u2028" : "\\u2029");
+			p += 3;
+			continue;
+		}
+		switch (*p) {
+		case '\\': websWrite(wp, "\\\\"); break;
+		case '\'': websWrite(wp, "\\'"); break;
+		case '"': websWrite(wp, "\\\""); break;
+		case '<': websWrite(wp, "\\u003c"); break;
+		case '>': websWrite(wp, "\\u003e"); break;
+		case '&': websWrite(wp, "\\u0026"); break;
+		case '\b': websWrite(wp, "\\b"); break;
+		case '\f': websWrite(wp, "\\f"); break;
+		case '\n': websWrite(wp, "\\n"); break;
+		case '\r': websWrite(wp, "\\r"); break;
+		case '\t': websWrite(wp, "\\t"); break;
+		default:
+			if (*p < 0x20 || *p == 0x7f)
+				websWrite(wp, "\\u%04x", *p);
+			else
+				websWrite(wp, "%c", *p);
+		}
+		p++;
+	}
+	websWrite(wp, "\"");
+}
+
 void
 _get_vpn_crt_value(int eid, webs_t wp, int type, int cert, int idx) {
 	char buf[8000];
 	char filename[32];
-	char *c;
 
 	get_ovpn_filename(type, idx, cert, filename, sizeof(filename));
 	get_ovpn_key(type, idx, cert, buf, sizeof(buf));
 
-	websWrite(wp, "%s=['", filename);
+	websWrite(wp, "%s=[", filename);
+	ovpn_write_js_string(wp, buf);
+	websWrite(wp, "];\n");
+}
 
-	for (c = buf; *c; c++) {
-		if (isprint(*c) &&
-			*c != '"' && *c != '&' && *c != '<' && *c != '>')
-			websWrite(wp, "%c", *c);
-		else
-			websWrite(wp, "&#%d", *c);
-	}
-	websWrite(wp, "'];\n");
+static int
+ej_httpd_csrf_token(int eid, webs_t wp, int argc, char_t **argv)
+{
+	return websWrite(wp, "%s", httpd_get_csrf_token());
 }
 
 static int
@@ -2930,15 +3182,18 @@ static void do_html_post_and_get(char *url, FILE *stream, int len, char *boundar
 	if (fgets(post_buf, MIN(len+1, sizeof(post_buf)), stream)){
 		len -= strlen(post_buf);
 
-		while (len--)
-			(void)fgetc(stream);
+		while (len > 0) {
+			if (fgetc(stream) == EOF)
+				break;
+			--len;
+		}
 	}
 	strlcpy(post_json_buf, post_buf, sizeof(post_json_buf));
 
 	query = url;
 	strsep(&query, "?");
 
-	HTTPD_DBG("post_buf = %s, query = %s\n", post_buf, query);
+	HTTPD_DBG("POST request received; payload omitted\n");
 
 	if (query && strlen(query) > 0){
 		if (strlen(post_buf) > 0)
@@ -3663,11 +3918,48 @@ int validate_instance(webs_t wp, char *name, json_object *root)
 }
 
 static
+int rstats_path_valid(const char *path)
+{
+	const unsigned char *p, *component;
+	size_t length;
+
+	if (!path || !*path || !strcmp(path, "*nvram"))
+		return 1;
+	if (strncmp(path, "/mnt/", 5) != 0)
+		return 0;
+
+	component = (const unsigned char *)path + 5;
+	if (!*component)
+		return 0;
+	for (p = component; ; ++p) {
+		if (*p == '/' || *p == '\0') {
+			length = p - component;
+			if (length == 0 ||
+			    (length == 1 && component[0] == '.') ||
+			    (length == 2 && component[0] == '.' && component[1] == '.'))
+				return 0;
+			if (*p == '\0')
+				return 1;
+			component = p + 1;
+			if (!*component)
+				return 1;
+		} else if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		             (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.')) {
+			return 0;
+		}
+	}
+}
+
+static
 int nvram_check(char *name, char *value, struct nvram_tuple *t, char *output)
 {
 	int ret = 0;
 
-	if(!strcmp(name, "vpn_serverx_clientlist") || !strcmp(name, "pptpd_clientlist"))
+	if (!strcmp(name, "rstats_path") && !rstats_path_valid(value)) {
+		ret = 1;
+		logmessage("httpd", "nvram_check fail: invalid rstats_path");
+	}
+	else if(!strcmp(name, "vpn_serverx_clientlist") || !strcmp(name, "pptpd_clientlist"))
 	{
 		char *str1 = NULL, *str2 = NULL, *buf = NULL, *val = NULL;
 		val = buf = strdup(value);
@@ -4165,7 +4457,10 @@ int validate_apply(webs_t wp, json_object *root)
 				}
 			}
 			else if (!strcmp(name, "vpndirector_rulelist")) {
-				ovpn_set_policy_rules(value);
+				if (ovpn_set_policy_rules(value) == 0)
+					nvram_modified = 1;
+				else
+					logmessage("httpd", "failed to save VPN Director rules");
 			}
 #endif
 			else if(!strncmp(name, "sshd_", 5)) {
@@ -5303,6 +5598,9 @@ static int ej_update_variables(int eid, webs_t wp, int argc, char_t **argv)
 #if defined(RTCONFIG_DUALWAN) && defined(RTCONFIG_USB)
 	int usb_modem_plug = usb_modem_plugged();
 #endif
+
+	if (!httpd_check_request_origin())
+		return 0;
 
 #if defined(RTCONFIG_RALINK)
 	sleep1 = 10;
@@ -6962,6 +7260,68 @@ int ej_dhcp_leases(int eid, webs_t wp, int argc, char_t **argv)
 	return 0;
 }
 
+static int valid_dhcp_lease_hwaddr(const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+	size_t bytes = 0;
+
+	if (!value || !*value)
+		return 0;
+	if (isxdigit(p[0]) && isxdigit(p[1]) && p[2] == '-')
+		p += 3;
+
+	while (*p) {
+		if (!p[0] || !p[1] || !isxdigit(p[0]) || !isxdigit(p[1]))
+			return 0;
+		p += 2;
+		bytes++;
+		if (!*p)
+			break;
+		if (*p++ != ':' || !*p)
+			return 0;
+	}
+	return bytes > 0 && bytes <= 16;
+}
+
+static int valid_dhcp_lease_hostname(const char *value)
+{
+	const unsigned char *p = (const unsigned char *)value;
+	size_t len, label_len = 0;
+	int first_label = 1;
+
+	if (!value || !*value)
+		return 0;
+	if (strcmp(value, "*") == 0)
+		return 1;
+	len = strlen(value);
+	if (len > 253)
+		return 0;
+	for (; *p; p++) {
+		if (*p == '.') {
+			if (label_len == 0)
+				return 0;
+			label_len = 0;
+			first_label = 0;
+		} else if ((*p >= 'A' && *p <= 'Z') ||
+			   (*p >= 'a' && *p <= 'z') ||
+			   (*p >= '0' && *p <= '9') ||
+			   *p == '-' || *p == '_') {
+			if (first_label && label_len == 0 && (*p == '-' || *p == '_'))
+				return 0;
+			if (++label_len > 63)
+				return 0;
+		} else
+			return 0;
+	}
+	return label_len != 0 || value[len - 1] == '.';
+}
+
+int valid_dhcp_lease_fields(const char *hwaddr, const char *hostname)
+{
+	return valid_dhcp_lease_hwaddr(hwaddr) &&
+	       valid_dhcp_lease_hostname(hostname);
+}
+
 int
 ej_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 {
@@ -6995,6 +7355,8 @@ ej_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 			// hwaddr = next ? : "";
 			continue;
 		} else if (inet_pton(AF_INET, ipaddr, &addr4) == 0)
+			continue;
+		if (!valid_dhcp_lease_fields(hwaddr, name))
 			continue;
 
 		ret += websWrite(wp,
@@ -7050,11 +7412,15 @@ ej_dhcpLeaseMacList(int eid, webs_t wp, int argc, char_t **argv)
 			continue;
 		} else if (inet_pton(AF_INET, ipaddr, &addr4) == 0)
 			continue;
+		if (!valid_dhcp_lease_fields(hwaddr, name))
+			continue;
 
 		/* each char expands to %XX at max */
 		name_len = strlen(name) * sizeof(char)*3 + sizeof(char);
 
 		if (name_len > sizeof(tmp)) {
+			if (buf != tmp)
+				free(buf);
 			buf = (char *)malloc(name_len);
 			if (buf == NULL) {
 				csprintf("No memory.\n");
@@ -7126,6 +7492,8 @@ ej_lan_leases(int eid, webs_t wp, int argc, char_t **argv)
 			continue;
 		} else if (inet_pton(AF_INET, ipaddr, &addr4) == 0)
 			continue;
+		if (!valid_dhcp_lease_fields(hwaddr, name))
+			continue;
 
 		if (expires) {
 			snprintf(timestr, sizeof(timestr), "%u:%02u:%02u",
@@ -7150,7 +7518,7 @@ ej_IP_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 	struct in_addr addr4;
 	struct in6_addr addr6;
 	char line[256];
-	char *ipaddr, *name, *next;
+	char *hwaddr, *ipaddr, *name, *next;
 	unsigned int expires;
 	int ret = 0;
 
@@ -7168,7 +7536,7 @@ ej_IP_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 			continue;
 
 		strsep(&next, " ");
-		strsep(&next, " ") ? : ""; // hwaddr
+		hwaddr = strsep(&next, " ") ? : "";
 		ipaddr = strsep(&next, " ") ? : "";
 		name = strsep(&next, " ") ? : "";
 
@@ -7176,6 +7544,8 @@ ej_IP_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 			/* skip ipv6 leases, thay have no hwaddr, but client id */
 			continue;
 		} else if (inet_pton(AF_INET, ipaddr, &addr4) == 0)
+			continue;
+		if (!valid_dhcp_lease_fields(hwaddr, name))
 			continue;
 
 		ret += websWrite(wp,"['%s', '%s'],", ipaddr, name);
@@ -7188,13 +7558,34 @@ ej_IP_dhcpLeaseInfo(int eid, webs_t wp, int argc, char_t **argv)
 
 #ifdef RTCONFIG_IPV6
 #define DHCP_LEASE_FILE		"/var/lib/misc/dnsmasq.leases"
-#define IPV6_CLIENT_NEIGH	"/tmp/ipv6_neigh"
-#define IPV6_CLIENT_INFO	"/tmp/ipv6_client_info"
-//#define	IPV6_CLIENT_LIST	"/tmp/ipv6_client_list"	// Moved to httpd.h
+#define IPV6_CLIENT_INFO	"/tmp/httpd/ipv6_client_info"
 #define	MAC			1
 #define	HOSTNAME		2
 #define	IPV6_ADDRESS		3
 #define BUFSIZE			8192
+#define IPV6_CLIENT_ADDRS_MAX	128
+
+static int append_joined_value(char *buffer, size_t buffer_size,
+			       const char *separator, const char *value)
+{
+	size_t used = strlen(buffer);
+	size_t separator_len = used ? strlen(separator) : 0;
+	size_t value_len = strlen(value);
+	size_t remaining;
+
+	if (used >= buffer_size)
+		return 0;
+	remaining = buffer_size - used;
+	if (separator_len >= remaining)
+		return 0;
+	remaining -= separator_len;
+	if (value_len >= remaining)
+		return 0;
+	if (separator_len)
+		memcpy(buffer + used, separator, separator_len);
+	memcpy(buffer + used + separator_len, value, value_len + 1);
+	return 1;
+}
 
 static int compare_back(FILE *fp, int current_line, char *buffer, const size_t len);
 static int check_mac_previous(char *mac);
@@ -7202,38 +7593,78 @@ static char *value(FILE *fp, int line, int token);
 static void find_hostname_by_mac(char *mac, char *hostname, int hostname_len);
 static int total_lines = 0;
 
-/* Init File and clear the content */
-void init_file(char *file)
+static FILE *open_ipv6_scratch(const char *file, int flags, int truncate)
 {
 	FILE *fp;
+	struct stat st;
+	int fd;
+	const char *mode;
 
-	if ((fp = fopen(file ,"w")) == NULL) {
-		_dprintf("can't open %s: %s", file,
-			strerror(errno));
+	if (httpd_ensure_temp_dir() != 0)
+		return NULL;
+
+	fd = open(file, flags | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		goto ERROR;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || ((flags & O_WRONLY) && fchmod(fd, 0600) != 0)) {
+		errno = EPERM;
+		close(fd);
+		goto ERROR;
 	}
+	if (truncate && ftruncate(fd, 0) != 0) {
+		close(fd);
+		goto ERROR;
+	}
+	mode = !(flags & O_WRONLY) ? "r" : (flags & O_APPEND) ? "a" : "w";
+	if ((fp = fdopen(fd, mode)) == NULL) {
+		close(fd);
+		goto ERROR;
+	}
+	return fp;
 
-	fclose(fp);
+ERROR:
+	_dprintf("can't safely open %s: %s", file, strerror(errno));
+	return NULL;
 }
 
-void save_file(const char *file, const char *fmt, ...)
+static int init_file(const char *file)
+{
+	FILE *fp = open_ipv6_scratch(file, O_WRONLY | O_CREAT, 1);
+
+	if (!fp)
+		return -1;
+	if (fclose(fp) != 0) {
+		_dprintf("can't close %s: %s", file, strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int save_file(const char *file, const char *fmt, ...)
 {
 	char buf[BUFSIZE];
 	va_list args;
 	FILE *fp;
+	int formatted_len, write_error, close_error;
 
-	if ((fp = fopen(file ,"a")) == NULL) {
-		_dprintf("can't open %s: %s", file,
-			strerror(errno));
+	va_start(args, fmt);
+	formatted_len = vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+	if (formatted_len < 0 || formatted_len >= (int)sizeof(buf)) {
+		_dprintf("record too large for %s", file);
+		return -1;
 	}
+	if ((fp = open_ipv6_scratch(file, O_WRONLY | O_CREAT | O_APPEND, 0)) == NULL)
+		return -1;
 
-	va_start(args, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, args);
-	va_end(args);
-	va_start(args, fmt);
-	fprintf(fp, "%s", buf);
-	va_end(args);
-
-	fclose(fp);
+	write_error = fputs(buf, fp) == EOF;
+	close_error = fclose(fp) != 0;
+	if (write_error || close_error) {
+		_dprintf("can't write %s: %s", file, strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 static char *get_stok(char *str, char *dest, char delimiter, const size_t dest_sz)
@@ -7302,7 +7733,7 @@ static int check_mac_previous(char *mac)
 	char temp[BUFSIZE];
 	memset(temp, 0, sizeof(temp));
 
-	if ((fp = fopen(IPV6_CLIENT_LIST, "r")) == NULL)
+	if ((fp = open_ipv6_scratch(IPV6_CLIENT_LIST, O_RDONLY, 0)) == NULL)
 	{
 		_dprintf("can't open %s: %s", IPV6_CLIENT_LIST,
 			strerror(errno));
@@ -7324,9 +7755,13 @@ static int check_mac_previous(char *mac)
 static int compare_back(FILE *fp, int current_line, char *buffer, const size_t len)
 {
 	int i = 0;
+	int address_count = 1;
+	size_t buffer_len;
 	char mac[32], compare_mac[32];
 
-	buffer[strlen(buffer) -1] = '\0';
+	buffer_len = strlen(buffer);
+	if (buffer_len && buffer[buffer_len - 1] == '\n')
+		buffer[--buffer_len] = '\0';
 	strlcpy(mac, value(fp, current_line, MAC), sizeof(mac));
 
 	if (check_mac_previous(mac))
@@ -7335,8 +7770,11 @@ static int compare_back(FILE *fp, int current_line, char *buffer, const size_t l
 	for(i = 0; i<(total_lines - current_line); i++) {
 		strlcpy(compare_mac, value(fp, current_line + 1 + i, MAC), sizeof(compare_mac));
 		if (strcmp(mac, compare_mac) == 0) {
-			strlcat(buffer, ",", len);
-			strlcat(buffer, value(fp, current_line + 1 + i, IPV6_ADDRESS), len);
+			if (address_count >= IPV6_CLIENT_ADDRS_MAX || len <= 1 ||
+			    !append_joined_value(buffer, len - 1, ",",
+						 value(fp, current_line + 1 + i, IPV6_ADDRESS)))
+				break;
+			address_count++;
 		}
 	}
 	save_file(IPV6_CLIENT_LIST, "%s\n", buffer);
@@ -7348,7 +7786,9 @@ static void find_hostname_by_mac(char *mac, char *hostname, int hostname_len)
 {
 	FILE *fp;
 	unsigned int expires;
-	char *macaddr, *ipaddr, *host_name, *next;
+	char *expires_token, *macaddr, *ipaddr, *host_name, *next, *line_end;
+	char extra;
+	size_t line_len;
 	char line[256];
 
 	if ((fp = fopen(DHCP_LEASE_FILE, "r")) == NULL)
@@ -7361,23 +7801,36 @@ static void find_hostname_by_mac(char *mac, char *hostname, int hostname_len)
 
 	while ((next = fgets(line, sizeof(line), fp)) != NULL)
 	{
-		if (sscanf(next, "%u ", &expires) != 1)
+		line_len = strlen(line);
+		line_end = strchr(line, '\n');
+		if (line_len == sizeof(line) - 1 && line_end == NULL) {
+			int ch = fgetc(fp);
+			if (ch != EOF) {
+				while (ch != '\n' && ch != EOF)
+					ch = fgetc(fp);
+				continue;
+			}
+		}
+		if (line_end != NULL)
+			*line_end = '\0';
+
+		next = line;
+		expires_token = strsep(&next, " ");
+		if (expires_token == NULL || sscanf(expires_token, "%u%c", &expires, &extra) != 1)
 			continue;
 
-		strsep(&next, " ");
-		macaddr = strsep(&next, " ") ? : "";
-		ipaddr = strsep(&next, " ") ? : "";
-		host_name = strsep(&next, " ") ? : "";
+		macaddr = strsep(&next, " ");
+		ipaddr = strsep(&next, " ");
+		host_name = strsep(&next, " ");
+		if (macaddr == NULL || ipaddr == NULL || host_name == NULL ||
+		    strlen(macaddr) != 17 || *ipaddr == '\0')
+			continue;
 
 		if (strncasecmp(macaddr, mac, 17) == 0) {
 			fclose(fp);
 			strlcpy(hostname, host_name, hostname_len);
 			return;
 		}
-
-		memset(macaddr, 0, 32);
-		memset(ipaddr, 0, 128);
-		memset(host_name, 0, 64);
 	}
 	fclose(fp);
 END:
@@ -7388,7 +7841,7 @@ void get_ipv6_client_info()
 {
 	int i = 0;
 	FILE *fp;
-	char buffer[128], ipv6_addr[128], mac[32], lan_ifname[128] = {0};
+	char command[256], buffer[128], ipv6_addr[128], mac[32], lan_ifname[128] = {0};
 	char *ptr_end, hostname[64];
 
 	strlcpy(lan_ifname, nvram_safe_get("lan_ifname"), sizeof(lan_ifname));
@@ -7399,18 +7852,19 @@ void get_ipv6_client_info()
 		}
 	}
 
-	doSystem("ip -f inet6 neigh show dev %s > %s", lan_ifname, IPV6_CLIENT_NEIGH);
-	usleep(1000);
-
-	if ((fp = fopen(IPV6_CLIENT_NEIGH, "r")) == NULL)
-	{
-		_dprintf("can't open %s: %s", IPV6_CLIENT_NEIGH,
-			strerror(errno));
+	if (snprintf(command, sizeof(command), "ip -f inet6 neigh show dev '%s'",
+	    lan_ifname) >= sizeof(command))
+		return;
+	if ((fp = popen(command, "r")) == NULL) {
+		_dprintf("can't run ip neigh: %s", strerror(errno));
 
 		return;
 	}
 
-	init_file(IPV6_CLIENT_INFO);
+	if (init_file(IPV6_CLIENT_INFO) != 0) {
+		pclose(fp);
+		return;
+	}
 	while (fgets(buffer, 128, fp)) {
 		int temp_len = strlen(buffer);
 		if (temp_len && buffer[temp_len-1] == '\n')
@@ -7432,7 +7886,7 @@ void get_ipv6_client_info()
 
 		memset(buffer, 0, sizeof(buffer));
 	}
-	fclose(fp);
+	pclose(fp);
 }
 
 void get_ipv6_client_list(void)
@@ -7441,9 +7895,10 @@ void get_ipv6_client_list(void)
 	int line_index = 1;
 	char temp[BUFSIZE];
 	memset(temp, 0, sizeof(temp));
-	init_file(IPV6_CLIENT_LIST);
+	if (init_file(IPV6_CLIENT_LIST) != 0)
+		return;
 
-	if ((fp = fopen(IPV6_CLIENT_INFO, "r")) == NULL)
+	if ((fp = open_ipv6_scratch(IPV6_CLIENT_INFO, O_RDONLY, 0)) == NULL)
 	{
 		_dprintf("can't open %s: %s", IPV6_CLIENT_INFO,
 			strerror(errno));
@@ -7473,7 +7928,7 @@ static int ipv6_client_numbers(void)
 	int numbers = 0;
 	char temp[BUFSIZE];
 
-	if ((fp = fopen(IPV6_CLIENT_LIST, "r")) == NULL)
+	if ((fp = open_ipv6_scratch(IPV6_CLIENT_LIST, O_RDONLY, 0)) == NULL)
 	{
 		_dprintf("can't open %s: %s", IPV6_CLIENT_LIST,
 			strerror(errno));
@@ -7495,8 +7950,8 @@ ej_lan_ipv6_network(int eid, webs_t wp, int argc, char_t **argv)
 	FILE *fp;
 	char buf[64+32+8192+1];
 	char *hostname, *macaddr, ipaddrs[8192+1];
-	char dnsbuf[INET6_ADDRSTRLEN*3 + 3], *next;
-	char *wan_type, *wan_dns, *p;
+	char dnsbuf[INET6_ADDRSTRLEN*3 + 3];
+	char *wan_type, *wan_dns;
 	int service, i, ret = 0;
 
 	if (!(ipv6_enabled() && is_routing_enabled())) {
@@ -7567,12 +8022,13 @@ ej_lan_ipv6_network(int eid, webs_t wp, int argc, char_t **argv)
 		/* fall through */
 	default:
 		dnsbuf[0] = '\0';
-		next = dnsbuf;
 		for (i = 1; i <= 3; i++) {
 			char tmp[sizeof("ipv6_dnsXXX")];
 			snprintf(tmp, sizeof(tmp), "ipv6_dns%d", i);
-			next += snprintf(next, sizeof(dnsbuf) + dnsbuf - next,
-				    *dnsbuf ? " %s" : "%s", nvram_safe_get(ipv6_nvname(tmp)));
+			wan_dns = nvram_safe_get(ipv6_nvname(tmp));
+			if (*wan_dns &&
+			    !append_joined_value(dnsbuf, sizeof(dnsbuf), " ", wan_dns))
+				break;
 		}
 		wan_dns = dnsbuf;
 		//wan_domain = "";
@@ -7631,7 +8087,7 @@ ej_lan_ipv6_network(int eid, webs_t wp, int argc, char_t **argv)
 	get_ipv6_client_info();
 	get_ipv6_client_list();
 
-	if ((fp = fopen(IPV6_CLIENT_LIST, "r")) == NULL) {
+	if ((fp = open_ipv6_scratch(IPV6_CLIENT_LIST, O_RDONLY, 0)) == NULL) {
 		_dprintf("can't open %s: %s", IPV6_CLIENT_LIST, strerror(errno));
 		return ret;
 	}
@@ -7650,11 +8106,11 @@ ej_lan_ipv6_network(int eid, webs_t wp, int argc, char_t **argv)
 			snprintf(hostname + 29, 4, "...");
 
 		ipaddrs[0] = '\0';
-		p = ipaddrs;
 		while (ptr && *ptr) {
 			char *next = strsep(&ptr, ",\n");
-			if (next && *next)
-				p += snprintf(p, sizeof(ipaddrs) + ipaddrs - p, "%s%s", *ipaddrs ? ", " : "", next);
+			if (next && *next &&
+			    !append_joined_value(ipaddrs, sizeof(ipaddrs), ", ", next))
+				break;
 		}
 
 		ret += websWrite(wp, "%-32s %-17s %-39s\n",
@@ -8119,11 +8575,31 @@ netool(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, char_
 		
 		FILE *fp;
 		char buf[4096];
-		char path[256];
+		struct stat st;
+		int dirfd, resultfd;
 		
-		snprintf(path, sizeof(path), NETOOL_RESULT_DIR"/%s", req_t.target);
+		dirfd = -1;
+		resultfd = -1;
+		if (req_t.target[0] && !strchr(req_t.target, '/') &&
+		    strcmp(req_t.target, ".") && strcmp(req_t.target, ".."))
+			dirfd = open(NETOOL_RESULT_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+		if (dirfd >= 0 && fstat(dirfd, &st) == 0 && S_ISDIR(st.st_mode) &&
+		    st.st_uid == 0 && !(st.st_mode & 0077))
+			resultfd = openat(dirfd, req_t.target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		if (dirfd >= 0)
+			close(dirfd);
+		if (resultfd >= 0 && fstat(resultfd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_uid == 0 && st.st_nlink == 1 && !(st.st_mode & 0022)) {
+			fp = fdopen(resultfd, "r");
+			if (!fp)
+				close(resultfd);
+		} else {
+			if (resultfd >= 0)
+				close(resultfd);
+			fp = NULL;
+		}
 		
-		if ((fp = fopen(path, "r")) != NULL) {
+		if (fp != NULL) {
 			
 			websWrite(wp, "{\"result\":");
 			while(fgets(buf, sizeof(buf), fp) != NULL) {
@@ -8178,14 +8654,21 @@ static int ej_get_arp_table(int eid, webs_t wp, int argc, char_t **argv){
 		|| (defined(RTCONFIG_RALINK) && defined(RTCONFIG_WIRELESSREPEATER)) \
 		|| defined(RTCONFIG_QCA) || defined(RTCONFIG_REALTEK) \
 		|| defined(RTCONFIG_QSR10G) || defined(RTCONFIG_LANTIQ)
+#define APSCAN_INFO_DIR "/tmp/apscan"
+#define APSCAN_INFO_FILE "apscan_info.txt"
+
 static int ej_get_ap_info(int eid, webs_t wp, int argc, char_t **argv)
 {
 	FILE *fp;
 	char buf[MAX_LINE_SIZE];
+	char row_json[MAX_LINE_SIZE + 3];
 	int ret_l = 0;
-	unsigned int i_l, len_l;
-	int i;
+	size_t row_len;
+	int i, field_count, first_row = 1;
 	int lock;
+	int directory_fd = -1, file_fd = -1;
+	struct stat st;
+	json_object *ap_row, *ap_field;
 
 	// get info from file generated by wlc_scan
 	if(nvram_get_int("wlc_scan_state")!=WLCSCAN_STATE_FINISHED){
@@ -8193,33 +8676,59 @@ static int ej_get_ap_info(int eid, webs_t wp, int argc, char_t **argv)
 		return ret_l;
 	}
 	lock = file_lock("sitesurvey");
-	fp = fopen("/tmp/apscan_info.txt", "r");
-	if( fp == NULL ){
+	directory_fd = open(APSCAN_INFO_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (directory_fd >= 0 && fstat(directory_fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    st.st_uid == 0 && !(st.st_mode & 0077))
+		file_fd = openat(directory_fd, APSCAN_INFO_FILE, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (file_fd < 0 || fstat(file_fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != 0 || st.st_nlink != 1 || (st.st_mode & 0077) ||
+	    (fp = fdopen(file_fd, "r")) == NULL) {
+		if (file_fd >= 0)
+			close(file_fd);
+		if (directory_fd >= 0)
+			close(directory_fd);
 		file_unlock(lock);
-		csprintf("[httpd] open apscan_info.txt error\n");
+		csprintf("[httpd] open protected apscan_info.txt error\n");
 		ret_l += websWrite(wp, "[]");
 		return ret_l;
-	}else{
-		ret_l += websWrite(wp, "[");
-
-		i = 0;
-		while (fgets(buf, MAX_LINE_SIZE, fp)){
-			if(i>0) ret_l += websWrite(wp, ",");
-			len_l = strlen(buf);
-			i_l = 0;
-			while (i_l < len_l + 1){
-				if(buf[i_l] == '\n') buf[i_l] = '\0';
-				i_l++;
-			}
-			ret_l += websWrite(wp, "[");
-			ret_l += websWrite(wp, "%s", buf);
-			ret_l += websWrite(wp, "]");
-			memset(buf, 0, MAX_LINE_SIZE);
-			i++;
-		}
-
-		ret_l += websWrite(wp, "]");
 	}
+	close(directory_fd);
+	ret_l += websWrite(wp, "[");
+	while (fgets(buf, sizeof(buf), fp)) {
+		row_len = strlen(buf);
+		while (row_len > 0 && (buf[row_len - 1] == '\n' || buf[row_len - 1] == '\r'))
+			row_len--;
+		if (row_len + 3 > sizeof(row_json))
+			continue;
+		row_json[0] = '[';
+		memcpy(row_json + 1, buf, row_len);
+		row_json[row_len + 1] = ']';
+		row_json[row_len + 2] = '\0';
+		ap_row = json_tokener_parse(row_json);
+		if (!ap_row || json_object_get_type(ap_row) != json_type_array) {
+			if (ap_row)
+				json_object_put(ap_row);
+			continue;
+		}
+		field_count = json_object_array_length(ap_row);
+		if (field_count != 9 && field_count != 10) {
+			json_object_put(ap_row);
+			continue;
+		}
+		for (i = 0; i < field_count; i++) {
+			ap_field = json_object_array_get_idx(ap_row, i);
+			if (!ap_field || json_object_get_type(ap_field) != json_type_string)
+				break;
+		}
+		if (i == field_count) {
+			if (!first_row)
+				ret_l += websWrite(wp, ",");
+			ret_l += websWrite(wp, "%s", json_object_to_json_string(ap_row));
+			first_row = 0;
+		}
+		json_object_put(ap_row);
+	}
+	ret_l += websWrite(wp, "]");
 	fclose(fp);
 	file_unlock(lock);
 	return ret_l;
@@ -8509,6 +9018,14 @@ finish:
 			}
 		}
 	}
+
+	if (ruleIdxArray)
+		json_object_put(ruleIdxArray);
+	if (statusArray)
+		json_object_put(statusArray);
+	if (timeArray)
+		json_object_put(timeArray);
+
 	return have_data;
 }
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
@@ -9302,13 +9819,18 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 	CLIENT_DPRINTF("get_client_detail_info start\n");
 	int i, shm_client_info_id;
 	void *shared_client_info = (void *) 0;
-	char mac_buf[32], dev_name[32];
+	char mac_buf[32];
 	char type[8], online[8], defaultType[8], macRepeat[8], opMode[8], rssi[8], wtfast[8], internetState[8], wireless[8];
 	char ipaddr[16];
+	char apple_model[17], vendor_name[129], ssid[33], tx_rate[8], rx_rate[11];
+	char connect_time[13], ip_method[8];
 	P_CLIENT_DETAIL_INFO_TABLE p_client_info_tab;
 	int lock;
-	char devname[LINE_SIZE], character;
-	int j, len;
+	char devname[LINE_SIZE];
+	int client_count;
+#if defined(RTCONFIG_FBWIFI) || defined(RTCONFIG_CAPTIVE_PORTAL)
+	char wl_interface[2] = "";
+#endif
 
 	struct json_object *client = NULL;
 	struct json_object *customList = NULL, *qosRuleList = NULL, *wtfRulelist = NULL, *multifilterList = NULL, *custom_attr_get = NULL;
@@ -9374,7 +9896,7 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 	nvram_set("nmp_wl_offline_check", "1");
 
 	lock = file_lock("networkmap");
-	shm_client_info_id = shmget((key_t)shmkey, sizeof(CLIENT_DETAIL_INFO_TABLE), 0666|IPC_CREAT);
+	shm_client_info_id = get_client_info_shm(shmkey);
 	if (shm_client_info_id == -1){
 		fprintf(stderr,"shmget failed\n");
 		file_unlock(lock);
@@ -9398,8 +9920,12 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 
 
 	p_client_info_tab = (P_CLIENT_DETAIL_INFO_TABLE)shared_client_info;
-	for(i = 0; i < p_client_info_tab->ip_mac_num; i++) {
-		memset(dev_name, 0, sizeof(dev_name));
+	client_count = p_client_info_tab->ip_mac_num;
+	if (client_count < 0)
+		client_count = 0;
+	else if (client_count > MAX_NR_CLIENT_LIST)
+		client_count = MAX_NR_CLIENT_LIST;
+	for(i = 0; i < client_count; i++) {
 		memset(ipaddr, 0, sizeof(ipaddr));
 		memset(mac_buf, 0, sizeof(mac_buf));
 		memset(devname, 0, LINE_SIZE);
@@ -9414,22 +9940,13 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 		memset(wireless, 0, sizeof(wireless));
 
 		if (*p_client_info_tab->user_define[i])
-			strlcpy(dev_name, (const char *)p_client_info_tab->user_define[i], sizeof(dev_name));
+			copy_client_json_text(devname, sizeof(devname), p_client_info_tab->user_define[i], sizeof(p_client_info_tab->user_define[i]));
 		else
-			strlcpy(dev_name, (const char *)p_client_info_tab->device_name[i], sizeof(dev_name));
+			copy_client_json_text(devname, sizeof(devname), p_client_info_tab->device_name[i], sizeof(p_client_info_tab->device_name[i]));
 
 #ifndef RTCONFIG_AMAS
 		if(p_client_info_tab->device_flag[i]&(1<<FLAG_EXIST)) {
 #endif
-			len = strlen(dev_name);
-			for (j = 0; (j < len) && (j < LINE_SIZE-1); j++) {
-				character = dev_name[j];
-				if ((isalnum(character)) || (character == ' ') || (character == '-') || (character == '_')
-					|| (character == '(') || (character == ')'))
-					devname[j] = character;
-				else
-					devname[j] = ' ';
-			}
 
 			snprintf(ipaddr, sizeof(ipaddr), "%d.%d.%d.%d", p_client_info_tab->ip_addr[i][0],p_client_info_tab->ip_addr[i][1],
 			p_client_info_tab->ip_addr[i][2],p_client_info_tab->ip_addr[i][3]);
@@ -9457,6 +9974,16 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 			snprintf(opMode, sizeof(opMode), "%d", p_client_info_tab->opMode[i]);
 			snprintf(rssi, sizeof(rssi), "%d", p_client_info_tab->rssi[i]);
 			snprintf(wireless, sizeof(wireless), "%d", p_client_info_tab->wireless[i]);
+			copy_client_json_text(apple_model, sizeof(apple_model), p_client_info_tab->apple_model[i], sizeof(p_client_info_tab->apple_model[i]));
+			copy_client_json_text(vendor_name, sizeof(vendor_name), p_client_info_tab->vendor_name[i], sizeof(p_client_info_tab->vendor_name[i]));
+			copy_client_json_text(ssid, sizeof(ssid), (const unsigned char *)p_client_info_tab->ssid[i], sizeof(p_client_info_tab->ssid[i]));
+			copy_client_json_text(tx_rate, sizeof(tx_rate), (const unsigned char *)p_client_info_tab->txrate[i], sizeof(p_client_info_tab->txrate[i]));
+			copy_client_json_text(rx_rate, sizeof(rx_rate), (const unsigned char *)p_client_info_tab->rxrate[i], sizeof(p_client_info_tab->rxrate[i]));
+			copy_client_json_text(connect_time, sizeof(connect_time), (const unsigned char *)p_client_info_tab->conn_time[i], sizeof(p_client_info_tab->conn_time[i]));
+			copy_client_json_text(ip_method, sizeof(ip_method), p_client_info_tab->ipMethod[i], sizeof(p_client_info_tab->ipMethod[i]));
+#if defined(RTCONFIG_FBWIFI) || defined(RTCONFIG_CAPTIVE_PORTAL)
+			copy_client_json_text(wl_interface, sizeof(wl_interface), (const unsigned char *)&p_client_info_tab->subunit[i], sizeof(p_client_info_tab->subunit[i]));
+#endif
 
 			client = json_object_new_object();
 			json_object_object_add(client, "type", json_object_new_string(type));
@@ -9473,8 +10000,8 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 			json_object_object_add(client, "isPrinter", json_object_new_string((p_client_info_tab->device_flag[i] & (1<FLAG_PRINTER)) ? "1" : "0"));
 			json_object_object_add(client, "isITunes", json_object_new_string((p_client_info_tab->device_flag[i] & (1<FLAG_ITUNE)) ? "1" : "0"));
 			json_object_object_add(client, "dpiType", json_object_new_string(""));
-			json_object_object_add(client, "dpiDevice", json_object_new_string((const char *) p_client_info_tab->apple_model[i]));
-			json_object_object_add(client, "vendor", json_object_new_string((const char *) p_client_info_tab->vendor_name[i]));
+			json_object_object_add(client, "dpiDevice", json_object_new_string(apple_model));
+			json_object_object_add(client, "vendor", json_object_new_string(vendor_name));
 			json_object_object_add(client, "isWL", json_object_new_string(wireless));
 			json_object_object_add(client, "isGN", json_object_new_string(""));
 #ifndef RTCONFIG_AMAS
@@ -9483,7 +10010,7 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 #else
 			json_object_object_add(client, "isOnline", json_object_new_string(online));
 #endif
-			json_object_object_add(client, "ssid", json_object_new_string(p_client_info_tab->ssid[i]));
+			json_object_object_add(client, "ssid", json_object_new_string(ssid));
 			if(!strcmp(ipaddr, nvram_safe_get("login_ip_str"))){
 				json_object_object_add(client, "isLogin", json_object_new_string("1"));
 			}
@@ -9494,17 +10021,17 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 
 			//wireless hook
 			json_object_object_add(client, "rssi", json_object_new_string(rssi));
-			json_object_object_add(client, "curTx", json_object_new_string(p_client_info_tab->txrate[i]));
-			json_object_object_add(client, "curRx", json_object_new_string(p_client_info_tab->rxrate[i]));
+			json_object_object_add(client, "curTx", json_object_new_string(tx_rate));
+			json_object_object_add(client, "curRx", json_object_new_string(rx_rate));
 			json_object_object_add(client, "totalTx", json_object_new_string(""));
 			json_object_object_add(client, "totalRx", json_object_new_string(""));
-			json_object_object_add(client, "wlConnectTime", json_object_new_string(p_client_info_tab->conn_time[i]));
+			json_object_object_add(client, "wlConnectTime", json_object_new_string(connect_time));
 #if defined(BRTAC828)
-			json_object_object_add(client, "wlInterface", json_object_new_string(&p_client_info_tab->subunit[i]));
+			json_object_object_add(client, "wlInterface", json_object_new_string(wl_interface));
 #endif
 
 			//ipMethod
-			json_object_object_add(client, "ipMethod", json_object_new_string((const char *) p_client_info_tab->ipMethod[i]));
+			json_object_object_add(client, "ipMethod", json_object_new_string(ip_method));
 
 			//check rog clientlist
 			if (strstr(nvram_safe_get("rog_clientlist"), mac_buf)) {
@@ -9782,16 +10309,60 @@ static int get_client_detail_info(struct json_object *clients, struct json_objec
 	return 0;
 }
 
+#define HTTPD_JSON_FD_MAX (8 * 1024 * 1024)
+
+/* json-c 0.12 has no json_object_from_fd(). Parse the descriptor that was
+ * already checked with fstat(), so the cache file is never reopened by name. */
+static struct json_object *httpd_json_object_from_fd(int fd, off_t size)
+{
+	struct json_object *obj = NULL;
+	char *buf;
+	size_t done = 0;
+	ssize_t n;
+
+	if (size <= 0 || size > HTTPD_JSON_FD_MAX)
+		return NULL;
+	buf = malloc((size_t)size + 1);
+	if (!buf)
+		return NULL;
+	while (done < (size_t)size) {
+		n = read(fd, buf + done, (size_t)size - done);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		done += (size_t)n;
+	}
+	if (done == (size_t)size) {
+		buf[done] = '\0';
+		obj = json_tokener_parse(buf);
+	}
+	free(buf);
+	return obj;
+}
+
 static int ej_get_clientlist(int eid, webs_t wp, int argc, char_t **argv)
 {
 	struct json_object *clients;
-	if((nvram_match("refresh_networkmap", "1") || nvram_match("rescan_networkmap", "1")) && (check_if_file_exist(NMP_CACHE_FILE)))
-	{
-		clients = json_object_from_file(NMP_CACHE_FILE);
-		websWrite(wp, "%s", json_object_to_json_string(clients));
-		if(clients)
-			json_object_put(clients);	
-		return 0;
+	if (nvram_match("refresh_networkmap", "1") || nvram_match("rescan_networkmap", "1")) {
+		int fd;
+		struct stat st;
+
+		clients = NULL;
+		if (httpd_ensure_temp_dir() == 0 &&
+		    (fd = open(NMP_CACHE_FILE, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) >= 0) {
+			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+			    st.st_nlink == 1 && (st.st_mode & 077) == 0)
+				clients = httpd_json_object_from_fd(fd, st.st_size);
+			close(fd);
+		}
+		if (clients && json_object_get_type(clients) == json_type_object) {
+			websWrite(wp, "%s", json_object_to_json_string(clients));
+			json_object_put(clients);
+			return 0;
+		}
+		if (clients)
+			json_object_put(clients);
 	}
 	
 	if(!pids("networkmap")){
@@ -9851,7 +10422,18 @@ static int ej_get_clientlist(int eid, webs_t wp, int argc, char_t **argv)
 	json_object_object_add(clients, "ClientAPILevel", json_object_new_string(CLIENTAPILEVEL));
 	websWrite(wp, "%s", json_object_to_json_string(clients));
 
-	json_object_to_file(NMP_CACHE_FILE, clients);
+	{
+		char cache_tmp[PATH_MAX];
+
+		if (httpd_create_tempfile(cache_tmp, sizeof(cache_tmp)) == 0) {
+			if (json_object_to_file(cache_tmp, clients) == 0) {
+				if (rename(cache_tmp, NMP_CACHE_FILE) != 0)
+					unlink(cache_tmp);
+			} else {
+				unlink(cache_tmp);
+			}
+		}
+	}
 	if(clients)
 		json_object_put(clients);
 	return 0;
@@ -10053,6 +10635,10 @@ static int ej_show_usb_path(int eid, webs_t wp, int argc, char_t **argv){
 			hub_order = atoi(ptr+1);
 		else
 			hub_order = 0;
+
+		if(port_order < 0 || port_order >= MAX_USB_PORT ||
+		   hub_order < 0 || hub_order >= MAX_USB_HUB_PORT)
+			continue;
 
 		if(get_path_by_node(interface->d_name, port_path, 8) == NULL)
 			continue;
@@ -10546,6 +11132,10 @@ static int ej_get_usb_info(int eid, webs_t wp, int argc, char_t **argv){
 			hub_order = atoi(ptr+1);
 		else
 			hub_order = 0;
+
+		if(port_order < 0 || port_order >= MAX_USB_PORT ||
+		   hub_order < 0 || hub_order >= MAX_USB_HUB_PORT)
+			continue;
 
 		if(get_path_by_node(interface->d_name, port_path, 8) == NULL)
 			continue;
@@ -11662,8 +12252,9 @@ ftpServerTree_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 		return 0;
 	}
 	else
-		websWrite(wp,buf);
+		websWrite(wp, "%s", buf);
 
+	free(buf);
 	return 0;
 }
 
@@ -14520,18 +15111,41 @@ wait_rc_misc()
 
         count = 0;
         wait_misc = nvram_get_int("wait_misc") ? : 20;
-        while (!nvram_get_int("stop_misc") && count++ < wait_misc) {
+	while (!nvram_get_int("stop_misc") && !nvram_match("upgrade_usb_error", "1") && count++ < wait_misc) {
                 _dprintf("\n%s: ...wait stop_misc completed...(%d)\n", __func__, count);
                 sleep(1);
         }
 
-	if(wait_ex) {
+	if(wait_ex && !nvram_match("upgrade_usb_error", "1")) {
 		_dprintf("wait more: %d\n", wait_ex);
 		sleep(wait_ex);
 	}
 
 	return count < wait_misc ? 1 : 0;
 }
+
+struct httpd_restore_spool {
+	char directory[64];
+	char path[80];
+	FILE *file;
+	struct stat identity;
+	int complete;
+};
+
+#define HTTPD_UPGRADE_DIRECTORY "/tmp/httpd-upgrade"
+#define HTTPD_UPGRADE_IMAGE "/tmp/httpd-upgrade/linux.trx"
+#define HTTPD_UPGRADE_IDENTITY "/tmp/httpd-upgrade/identity"
+
+static struct httpd_restore_spool upgrade_spool;
+
+static void httpd_spool_clear(struct httpd_restore_spool *spool);
+static int httpd_upgrade_spool_valid(struct httpd_restore_spool *spool);
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+/* Only DSL builds stage the image in the private spool; others keep /tmp/linux.trx. */
+static FILE *httpd_upgrade_spool_create(struct httpd_restore_spool *spool);
+static int httpd_upgrade_spool_publish(struct httpd_restore_spool *spool);
+#endif
+static void httpd_upgrade_spool_clear(struct httpd_restore_spool *spool);
 
 #ifdef RTAC68A
 static void
@@ -14550,12 +15164,14 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	char *reset = safe_get_cgi_json("reset",NULL);
 	char *bootnew = safe_get_cgi_json("bootnew",NULL);
 
-	char upload_fifo[64] = "/tmp/linux.trx";
+	char upload_fifo[80] = "/tmp/linux.trx";
 	FILE *fifo = NULL;
 	char buf[4096];
 	int ch/*, ver_chk = 0*/;
 	int count, cnt;
 	long filelen;
+	long upload_len;
+	struct stat upload_stat;
 	int offset;
 #ifndef RTCONFIG_SMALL_FW_UPDATE
 	struct sysinfo si;
@@ -14576,7 +15192,6 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	_dprintf("%s: stream len=%d\n", __func__, len);
 	nvram_set("upgrade_done", "0");
 
-	eval("/sbin/ejusb", "-1", "0");
 	upgrade_rc("stop", autoreboot, reset, bootnew, 0);
 	stop_upgrade_once = 1;
 
@@ -14638,7 +15253,6 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	f_write_string("/tmp/usb.log", "", 0, 0);
 
 #ifdef RTCONFIG_SMALL_FW_UPDATE
-	eval("/sbin/ejusb", "-1", "0");
 	upgrade_rc("stop", autoreboot, reset, bootnew, 0);
 	stop_upgrade_once = 1;
 	sleep(10);
@@ -14694,8 +15308,7 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	/* free memory should be 4 * TRX_size */
 	if ((si.freeram * si.mem_unit)/4 < len)
 		_dprintf("%s, small free mem...\n", __func__);
-	
-	eval("/sbin/ejusb", "-1", "0");
+
 	upgrade_rc("stop", autoreboot, reset, bootnew, 0);
 	stop_upgrade_once = 1;
 #endif
@@ -14715,7 +15328,15 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	_dprintf("%s, Chk len=%d(%d), comfw_remain=%d, ex_len=%d, cf_head_size=%d, total=%d\n", __func__, len, len-ex_len, comfw_rem_len, ex_len, sizeof(comfw_head), sizeof(comfw_head) + len + comfw_rem_len - ex_len);
 #endif
 	_dprintf("%s, Again chk len=%d, cf_force_write=%d\n", __func__, len, cf_force_write);
+	upload_len = 0;
 	wait_rc_misc();
+	if (nvram_match("upgrade_usb_error", "1")) {
+		_dprintf("%s: refusing firmware upgrade because USB storage could not be stopped safely\n", __func__);
+		nvram_unset("upgrade_usb_error");
+		stop_upgrade_once = 0;
+		upgrade_err = 1;
+		goto err;
+	}
 
 #if defined(RTCONFIG_PIPEFW)
 	sys_upgrade_bca(stream, &len, boundary);
@@ -14729,7 +15350,12 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 #if defined(RTCONFIG_QCA) || defined(RTCONFIG_RALINK)
 	if (!(fifo = fopen(upload_fifo, "w"))) goto err;
 #else
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (!(fifo = httpd_upgrade_spool_create(&upgrade_spool))) goto err;
+	strlcpy(upload_fifo, upgrade_spool.path, sizeof(upload_fifo));
+#else
 	if (!(fifo = fopen(upload_fifo, "a+"))) goto err;
+#endif
 #endif
 #ifdef HND_ROUTER
 	len = len - ex_len;
@@ -14799,7 +15425,9 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 				count = filelen; //only write the length byte to the file
 
 			filelen-=count;
-			fwrite(buf, 1, count, fifo);
+			if (fwrite(buf, 1, count, fifo) != (size_t)count)
+				goto err;
+			upload_len += count;
 		}
 	}
 
@@ -14820,24 +15448,84 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 
 		if (filelen>0)
 		{
-			fputc(ch, fifo);
+			if (fputc(ch, fifo) == EOF)
+				goto err;
+			upload_len++;
 			filelen--;
 		}
 	}
+	if (fflush(fifo) != 0)
+		goto err;
+	if (fifo == upgrade_spool.file) {
+		if (fstat(fileno(fifo), &upload_stat) != 0 || upload_stat.st_size != upload_len) {
+			upgrade_err = 1;
+			goto err;
+		}
+#ifdef RTCONFIG_DSL_TCLINUX
+		{
+			size_t boundary_len, trailer_len;
+			long image_len;
+
+			if (!boundary || !*boundary)
+				goto err;
+			boundary_len = strlen(boundary);
+			if (boundary_len > sizeof(buf) - 8)
+				goto err;
+			trailer_len = boundary_len + 8;
+			if (upload_len <= (long)trailer_len)
+				goto err;
+			image_len = upload_len - trailer_len;
+			if (fseek(fifo, image_len, SEEK_SET) != 0 ||
+			    fread(buf, 1, trailer_len, fifo) != trailer_len ||
+			    memcmp(buf, "\r\n--", 4) != 0 ||
+			    memcmp(buf + 4, boundary, boundary_len) != 0 ||
+			    memcmp(buf + 4 + boundary_len, "--\r\n", 4) != 0 ||
+			    ftruncate(fileno(fifo), image_len) != 0)
+				goto err;
+			upload_len = image_len;
+		}
+#endif
+		upgrade_spool.complete = 1;
+		if (!httpd_upgrade_spool_valid(&upgrade_spool))
+			goto err;
+	}
 	fclose(fifo);
+	if (fifo == upgrade_spool.file)
+		upgrade_spool.file = NULL;
 	fifo = NULL;
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (!httpd_upgrade_spool_valid(&upgrade_spool)) {
+		upgrade_err = 1;
+		goto err;
+	}
+#endif
 
 #ifdef RTCONFIG_DSL_REMOTE
 	int ret_val_sep;
-	ret_val_sep = separate_tc_fw_from_trx(upload_fifo);
-	// should router update tc fw?
-	if (ret_val_sep)
+#ifdef RTCONFIG_RALINK
+	ret_val_sep = separate_tc_fw_from_trx(upload_fifo, upload_len);
+	if (ret_val_sep && check_tc_firmware_crc())
+		goto err;
+#else
+	ret_val_sep = stage_tc_firmware_from_trx(upload_fifo, upload_len,
+						 HTTPD_UPGRADE_DIRECTORY, 1);
+	if (ret_val_sep < 0 ||
+	    (ret_val_sep > 0 && check_tc_firmware_stage(HTTPD_UPGRADE_DIRECTORY, 1) != 0))
+		goto err;
+#endif
+	if (ret_val_sep > 0)
 	{
-		if(check_tc_firmware_crc()) /* return 0 when pass */
-			goto err;
 #ifndef RTCONFIG_RALINK
 		nvram_set_int("reboot_time", nvram_get_int("reboot_time")+100);
 #endif
+	}
+#endif
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (!httpd_upgrade_spool_valid(&upgrade_spool)) {
+		upgrade_err = 1;
+		goto err;
 	}
 #endif
 
@@ -14851,6 +15539,13 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	if (upgrade_err) /* 0: legal image, 1: illegal image 2: new trx format validation failure */
 		goto err;
 
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (!httpd_upgrade_spool_publish(&upgrade_spool)) {
+		upgrade_err = 1;
+		goto err;
+	}
+#endif
+
 #endif  // RTCONFIG_PIPEFW
 err:
 #ifdef RTCONFIG_COMFW
@@ -14860,8 +15555,11 @@ err:
 	}
 #endif
 	nvram_set_int("upgrade_fw_status", FW_UPLOADING_ERROR);
-	if (fifo)
+	if (fifo) {
+		if (fifo == upgrade_spool.file)
+			upgrade_spool.file = NULL;
 		fclose(fifo);
+	}
 
 	/* Slurp anything remaining in the request */
 	_dprintf("\nSlurp remaining %d bytes\n", len);
@@ -14894,6 +15592,16 @@ do_upgrade_cgi(char *url, FILE *stream)
 
 	_dprintf("%s, upgrade_err=%d, upgrade_fw_status=%d\n", __func__, upgrade_err, nvram_get_int("upgrade_fw_status"));
 	_dprintf("%s, cgi flags:%s/%s/%s\n", __func__, autoreboot?:"Null", reset?:"Null", bootnew?:"Null");
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+	if (upgrade_err == 0 && upgrade_spool.directory[0] &&
+	    !httpd_upgrade_spool_valid(&upgrade_spool))
+		upgrade_err = 1;
+#endif
+	if (nvram_match("upgrade_usb_error", "1")) {
+		nvram_unset("upgrade_usb_error");
+		stop_upgrade_once = 0;
+		upgrade_err = 1;
+	}
 
         if(nvram_match("stop_upgrade", "1")) {
                 _dprintf("%s, stop upgrade\n", __func__);
@@ -14922,7 +15630,6 @@ do_upgrade_cgi(char *url, FILE *stream)
 #endif
 #ifndef RTCONFIG_SMALL_FW_UPDATE
 		if (!stop_upgrade_once){
-			eval("/sbin/ejusb", "-1", "0");
 			upgrade_rc("stop", autoreboot, reset, bootnew, 0);
 			stop_upgrade_once = 1;
 		}
@@ -14942,6 +15649,12 @@ do_upgrade_cgi(char *url, FILE *stream)
 			upgrade_rc("stop", autoreboot, reset, bootnew, 10);
 			stop_upgrade_once = 1;
 		}
+		if (upgrade_spool.directory[0]) {
+			if (err)
+				httpd_upgrade_spool_clear(&upgrade_spool);
+			else
+				memset(&upgrade_spool, 0, sizeof(upgrade_spool));
+		}
 #else // singleImg_b
 		_dprintf("Go create temp new-root env, show tmp fw\n");
 		system("ls -al /tmp");
@@ -14954,7 +15667,12 @@ do_upgrade_cgi(char *url, FILE *stream)
 			nvram_set_int("upgrade_fw_status", FW_TRX_CHECK_ERROR);
 		else	/* 1: illegal image */
 			nvram_set_int("upgrade_fw_status", FW_WRITING_ERROR);
-		unlink("/tmp/linux.trx");
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+		if (upgrade_spool.directory[0])
+			httpd_upgrade_spool_clear(&upgrade_spool);
+#else
+			unlink("/tmp/linux.trx");
+#endif
 
 		if (stop_upgrade_once) {
 			websApply(stream, "UpdateError_reboot.asp");
@@ -15088,11 +15806,223 @@ err:
 }
 #endif	/* RTCONFIG_SAVEJFFS */
 
+static struct httpd_restore_spool settings_spool;
+
+static void
+httpd_spool_clear(struct httpd_restore_spool *spool)
+{
+	if (spool->file)
+		fclose(spool->file);
+	if (spool->path[0])
+		unlink(spool->path);
+	if (spool->directory[0])
+		rmdir(spool->directory);
+	memset(spool, 0, sizeof(*spool));
+}
+
+static FILE *
+httpd_spool_create(struct httpd_restore_spool *spool)
+{
+	int fd;
+	struct stat st;
+
+	httpd_spool_clear(spool);
+	strlcpy(spool->directory, "/tmp/httpd-restore-XXXXXX", sizeof(spool->directory));
+	if (!mkdtemp(spool->directory)) {
+		spool->directory[0] = '\0';
+		return NULL;
+	}
+	if (lstat(spool->directory, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 077) != 0)
+		goto fail;
+	snprintf(spool->path, sizeof(spool->path), "%s/data", spool->directory);
+	fd = open(spool->path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		goto fail;
+	if (fstat(fd, &spool->identity) != 0 || !S_ISREG(spool->identity.st_mode) ||
+	    spool->identity.st_uid != 0 || spool->identity.st_nlink != 1 ||
+	    fchmod(fd, 0600) != 0) {
+		close(fd);
+		goto fail;
+	}
+	spool->file = fdopen(fd, "w+");
+	if (!spool->file) {
+		close(fd);
+		goto fail;
+	}
+	return spool->file;
+fail:
+	httpd_spool_clear(spool);
+	return NULL;
+}
+
+static int
+httpd_spool_valid(struct httpd_restore_spool *spool)
+{
+	struct stat st, opened;
+
+	return spool->complete && spool->file &&
+		lstat(spool->directory, &st) == 0 && S_ISDIR(st.st_mode) &&
+		st.st_uid == 0 && (st.st_mode & 077) == 0 &&
+		fstat(fileno(spool->file), &opened) == 0 &&
+		lstat(spool->path, &st) == 0 && S_ISREG(st.st_mode) &&
+		st.st_uid == 0 && st.st_nlink == 1 && (st.st_mode & 077) == 0 &&
+		st.st_dev == spool->identity.st_dev && st.st_ino == spool->identity.st_ino &&
+		st.st_dev == opened.st_dev && st.st_ino == opened.st_ino;
+}
+
+static int
+httpd_spool_reserve(struct httpd_restore_spool *spool, const char *name,
+		    char *path, size_t path_size)
+{
+	int fd;
+	struct stat st;
+
+	if (snprintf(path, path_size, "%s/%s", spool->directory, name) >= path_size) {
+		path[0] = '\0';
+		return -1;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0) {
+		path[0] = '\0';
+		return -1;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+	    st.st_nlink != 1 || fchmod(fd, 0600) != 0) {
+		close(fd);
+		goto fail;
+	}
+	if (close(fd) != 0)
+		goto fail;
+	return 0;
+fail:
+	unlink(path);
+	path[0] = '\0';
+	return -1;
+}
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+static FILE *
+httpd_upgrade_spool_create(struct httpd_restore_spool *spool)
+{
+	int fd, directory_fd;
+	struct stat st, path;
+
+	if (spool->directory[0])
+		return NULL;
+	directory_fd = open(HTTPD_UPGRADE_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (directory_fd < 0)
+		return NULL;
+	if (fstat(directory_fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    (st.st_mode & 07777) != 0700 || lstat(HTTPD_UPGRADE_DIRECTORY, &path) != 0 ||
+	    !S_ISDIR(path.st_mode) || path.st_dev != st.st_dev || path.st_ino != st.st_ino) {
+		close(directory_fd);
+		return NULL;
+	}
+	close(directory_fd);
+	strlcpy(spool->directory, HTTPD_UPGRADE_DIRECTORY, sizeof(spool->directory));
+	if (lstat(spool->directory, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 07777) != 0700)
+		goto fail;
+	strlcpy(spool->path, HTTPD_UPGRADE_IMAGE, sizeof(spool->path));
+	fd = open(spool->path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		goto fail;
+	if (fstat(fd, &spool->identity) != 0 || !S_ISREG(spool->identity.st_mode) ||
+	    spool->identity.st_uid != 0 || spool->identity.st_nlink != 1 ||
+	    fchmod(fd, 0600) != 0) {
+		close(fd);
+		goto fail;
+	}
+	spool->file = fdopen(fd, "w+");
+	if (!spool->file) {
+		close(fd);
+		goto fail;
+	}
+	return spool->file;
+fail:
+	httpd_upgrade_spool_clear(spool);
+	return NULL;
+}
+#endif
+
+static int
+httpd_upgrade_spool_valid(struct httpd_restore_spool *spool)
+{
+	struct stat directory, image, opened;
+
+	if (!spool->complete || strcmp(spool->directory, HTTPD_UPGRADE_DIRECTORY) ||
+	    strcmp(spool->path, HTTPD_UPGRADE_IMAGE) ||
+	    lstat(spool->directory, &directory) != 0 || !S_ISDIR(directory.st_mode) ||
+	    directory.st_uid != 0 || (directory.st_mode & 07777) != 0700 ||
+	    lstat(spool->path, &image) != 0 || !S_ISREG(image.st_mode) ||
+	    image.st_uid != 0 || image.st_nlink != 1 || (image.st_mode & 0777) != 0600 ||
+	    image.st_dev != spool->identity.st_dev || image.st_ino != spool->identity.st_ino)
+		return 0;
+	if (spool->file &&
+	    (fstat(fileno(spool->file), &opened) != 0 ||
+	     opened.st_dev != image.st_dev || opened.st_ino != image.st_ino))
+		return 0;
+	return 1;
+}
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+static int
+httpd_upgrade_spool_publish(struct httpd_restore_spool *spool)
+{
+	int fd, length, result = 0;
+	struct stat image;
+	char identity[96];
+
+	if (!httpd_upgrade_spool_valid(spool) || lstat(spool->path, &image) != 0)
+		return 0;
+	length = snprintf(identity, sizeof(identity), "%llu %llu %llu",
+		(unsigned long long)image.st_dev, (unsigned long long)image.st_ino,
+		(unsigned long long)image.st_size);
+	if (length <= 0 || length >= sizeof(identity))
+		return 0;
+	fd = open(HTTPD_UPGRADE_IDENTITY,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return 0;
+	if (fchmod(fd, 0600) != 0) {
+		close(fd);
+		unlink(HTTPD_UPGRADE_IDENTITY);
+		return 0;
+	}
+	if (write(fd, identity, length) == length && fsync(fd) == 0)
+		result = 1;
+	if (close(fd) != 0)
+		result = 0;
+	if (!result)
+		unlink(HTTPD_UPGRADE_IDENTITY);
+	return result;
+}
+#endif
+
+static void
+httpd_upgrade_spool_clear(struct httpd_restore_spool *spool)
+{
+	struct stat directory;
+
+	if (spool->file)
+		fclose(spool->file);
+	if (!strcmp(spool->directory, HTTPD_UPGRADE_DIRECTORY) &&
+	    lstat(spool->directory, &directory) == 0 && S_ISDIR(directory.st_mode) &&
+	    directory.st_uid == 0 && (directory.st_mode & 07777) == 0700) {
+		unlink(HTTPD_UPGRADE_IMAGE);
+		unlink(HTTPD_UPGRADE_IDENTITY);
+		unlink("/tmp/httpd-upgrade/tcfw.bin");
+		unlink("/tmp/httpd-upgrade/tclinux.bin");
+		unlink("/tmp/httpd-upgrade/ras.bin");
+	}
+	memset(spool, 0, sizeof(*spool));
+}
+
 static void
 do_upload_post(char *url, FILE *stream, int len, char *boundary)
 {
 	#define MAX_VERSION_LEN 64
-	char upload_fifo[] = "/tmp/settings_u.prf";
 	FILE *fifo = NULL;
 	char buf[1024];
 	int count, ret = EINVAL, ch;
@@ -15104,6 +16034,8 @@ do_upload_post(char *url, FILE *stream, int len, char *boundary)
 #if defined(RTCONFIG_SAVEJFFS)
 	int r;
 #endif
+
+	httpd_spool_clear(&settings_spool);
 
 	/* Look for our part */
 	while (len > 0) {
@@ -15130,7 +16062,7 @@ do_upload_post(char *url, FILE *stream, int len, char *boundary)
 		}
 	}
 
-	if (!(fifo = fopen(upload_fifo, "w")))
+	if (!(fifo = httpd_spool_create(&settings_spool)))
 		goto err;
 
 	filelen = len;
@@ -15205,7 +16137,8 @@ do_upload_post(char *url, FILE *stream, int len, char *boundary)
 		}
 
 		filelen -= count;
-		fwrite(buf, 1, count, fifo);
+		if (fwrite(buf, 1, count, fifo) != count)
+			goto err;
 	}
 
 #if defined(RTCONFIG_SAVEJFFS)
@@ -15222,21 +16155,24 @@ do_upload_post(char *url, FILE *stream, int len, char *boundary)
 			break;
 
 		if (filelen > 0) {
-			fputc(ch, fifo);
+			if (fputc(ch, fifo) == EOF)
+				goto err;
 			--filelen;
 		}
 	}
 
+	if (filelen > 0 || ferror(fifo) || fflush(fifo) != 0)
+		goto err;
+	settings_spool.complete = 1;
+	if (!httpd_spool_valid(&settings_spool))
+		goto err;
 	ret = 0;
-
-	fseek(fifo, 0, SEEK_END);
-	fclose(fifo);
 	fifo = NULL;
 	/*printf("done\n");*/
 
 err:
-	if (fifo)
-		fclose(fifo);
+	if (ret != 0)
+		httpd_spool_clear(&settings_spool);
 
 	/* Slurp anything remaining in the request */
 	while (len-- > 0)
@@ -15282,7 +16218,8 @@ do_upload_cgi(char *url, FILE *stream)
 	ret = fcntl(fileno(stream), F_GETOWN, 0);
 
 	/* Reboot if successful */
-	if (ret == 0)
+	if (ret == 0 && httpd_spool_valid(&settings_spool) &&
+	    sys_upload(settings_spool.path) == 0)
 	{
 		websApply(stream, "Uploading.asp");
 #ifdef RTCONFIG_HTTPS
@@ -15292,11 +16229,11 @@ do_upload_cgi(char *url, FILE *stream)
 #endif
 		shutdown(fileno(stream), SHUT_RDWR);
 #if defined(RTCONFIG_SAVEJFFS)
-		r = restore_jffs_cfgs("/tmp/settings_u.prf");
+		r = restore_jffs_cfgs(settings_spool.path);
 		dbg("Restore jffs cfgs to /jffs, return %d\n", r);
 		logmessage("savejffs", "Restore jffs cfgs to /jffs. (return %d)", r);
 #endif
-		sys_upload("/tmp/settings_u.prf");
+		httpd_spool_clear(&settings_spool);
 #ifdef RTCONFIG_LANTIQ
 		system("rm -f /jffs/db_*.tgz");
 #endif
@@ -15310,27 +16247,208 @@ do_upload_cgi(char *url, FILE *stream)
 	else
 	{
 		websApply(stream, "UploadError.asp");
-	   	//unlink("/tmp/settings_u.prf");
 	}
+	httpd_spool_clear(&settings_spool);
 }
 
 #ifdef RTCONFIG_OPENVPN
 
-#define VPN_CLIENT_UPLOAD	"/tmp/openvpn_file"
 #define JFFS_OPENVPN		"/jffs/openvpn/"
-#define OPENVPN_EXPORT_FILE	"/tmp/server_ovpn.cert"
 #define OPENVPN_UPLOAD_FLODER	"/tmp/server_ovpn_file"
 #define OPENVPN_UPLOAD_FILE	"/tmp/server_ovpn_file/server_ovpn.tgz"
+
+static struct httpd_restore_spool vpn_client_upload_spool;
+static int openvpn_upload_csrf_valid;
+
+static int
+openvpn_tar_read(FILE *archive, unsigned char *buffer, size_t length)
+{
+	size_t offset = 0;
+
+	while (offset < length) {
+		size_t count = fread(buffer + offset, 1, length - offset, archive);
+		if (!count)
+			return -1;
+		offset += count;
+	}
+	return 0;
+}
+
+static int
+openvpn_tar_octal(const unsigned char *field, size_t length, unsigned long *value)
+{
+	unsigned long result = 0;
+	size_t index = 0;
+	int digits = 0;
+
+	while (index < length && (field[index] == ' ' || field[index] == '\0'))
+		++index;
+	for (; index < length && field[index] >= '0' && field[index] <= '7'; ++index) {
+		if (result > (ULONG_MAX - (field[index] - '0')) / 8)
+			return -1;
+		result = result * 8 + field[index] - '0';
+		++digits;
+	}
+	for (; index < length; ++index)
+		if (field[index] != ' ' && field[index] != '\0')
+			return -1;
+	if (!digits)
+		return -1;
+	*value = result;
+	return 0;
+}
+
+static int
+openvpn_tar_name_slot(const unsigned char *name, size_t length, int unit)
+{
+	static const char *types[] = {
+		"ca", "ca_key", "client_crt", "client_key", "crt",
+		"dh", "key", "crl", "extra", "static"
+	};
+	char expected[64];
+	int index;
+
+	for (index = 0; index < ARRAY_SIZE(types); ++index) {
+		snprintf(expected, sizeof(expected), "vpn_crt_server%d_%s", unit, types[index]);
+		if (strlen(expected) == length && !memcmp(name, expected, length))
+			return index;
+	}
+	return -1;
+}
+
+static int
+openvpn_extract_server_cert_archive(int unit)
+{
+	unsigned char header[512], buffer[1024];
+	char path[256];
+	FILE *archive;
+	struct stat st;
+	unsigned long size, member_size, stored_sum, sum, trailer_size = 0;
+	unsigned int seen = 0;
+	unsigned long total_size = 0;
+	int members = 0, result = -1, status, fd = -1;
+
+	if (unit < 1 || unit > 2 ||
+	    lstat(OPENVPN_UPLOAD_FLODER, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    (st.st_mode & 077) != 0 || lstat(OPENVPN_UPLOAD_FILE, &st) != 0 ||
+	    !S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1 || st.st_size > 102400)
+		return -1;
+
+	archive = popen("gzip -dc " OPENVPN_UPLOAD_FILE, "r");
+	if (!archive)
+		return -1;
+
+	for (;;) {
+		size_t name_length = 0;
+		int slot, index, all_zero = 1;
+		ssize_t written;
+
+		if (openvpn_tar_read(archive, header, sizeof(header)) != 0)
+			goto done;
+		for (index = 0; index < sizeof(header); ++index)
+			if (header[index] != 0) {
+				all_zero = 0;
+				break;
+			}
+		if (all_zero) {
+			if (openvpn_tar_read(archive, header, sizeof(header)) != 0)
+				goto done;
+			for (index = 0; index < sizeof(header); ++index)
+				if (header[index] != 0)
+					goto done;
+			for (;;) {
+				size_t count = fread(buffer, 1, sizeof(buffer), archive);
+				if (!count)
+					break;
+				if (trailer_size + count > 11264)
+					goto done;
+				trailer_size += count;
+				for (index = 0; index < count; ++index)
+					if (buffer[index] != 0)
+						goto done;
+			}
+			if (ferror(archive) || !members)
+				goto done;
+			result = 0;
+			break;
+		}
+
+		for (index = 0; index < 100 && header[index]; ++index)
+			++name_length;
+		if (!name_length || index == 100 || (header[156] != '\0' && header[156] != '0'))
+			goto done;
+		for (index = 157; index < 257; ++index)
+			if (header[index] != 0)
+				goto done;
+		for (index = 345; index < 500; ++index)
+			if (header[index] != 0)
+				goto done;
+		if (openvpn_tar_octal(header + 148, 8, &stored_sum) != 0)
+			goto done;
+		sum = 0;
+		for (index = 0; index < sizeof(header); ++index)
+			sum += index >= 148 && index < 156 ? ' ' : header[index];
+		if (sum != stored_sum || openvpn_tar_octal(header + 124, 12, &size) != 0 ||
+		    size > 102400 || total_size > 102400 - size)
+			goto done;
+		member_size = size;
+		slot = openvpn_tar_name_slot(header, name_length, unit);
+		if (slot < 0 || (seen & (1U << slot)))
+			goto done;
+		seen |= 1U << slot;
+		snprintf(path, sizeof(path), "%s/%.*s", OPENVPN_UPLOAD_FLODER, (int)name_length, header);
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (fd < 0 || fchmod(fd, 0600) != 0)
+			goto done;
+		while (size) {
+			size_t count = size < sizeof(buffer) ? size : sizeof(buffer);
+			if (openvpn_tar_read(archive, buffer, count) != 0)
+				goto done;
+			{
+				size_t offset = 0;
+				while (offset < count) {
+					written = write(fd, buffer + offset, count - offset);
+					if (written < 0 && errno == EINTR)
+						continue;
+					if (written <= 0)
+						goto done;
+					offset += written;
+				}
+			}
+			size -= count;
+		}
+		if (close(fd) != 0) {
+			fd = -1;
+			goto done;
+		}
+		fd = -1;
+		total_size += member_size;
+		++members;
+		{
+			unsigned long padding = (512 - (member_size & 511)) & 511;
+			if (padding && openvpn_tar_read(archive, buffer, padding) != 0)
+				goto done;
+		}
+	}
+
+done:
+	if (fd >= 0)
+		close(fd);
+	status = pclose(archive);
+	if (status != 0)
+		result = -1;
+	return result;
+}
 
 static void
 do_vpnupload_post(char *url, FILE *stream, int len, char *boundary)
 {
-	char upload_fifo[] = VPN_CLIENT_UPLOAD;
 	FILE *fifo = NULL;
 	int ret = EINVAL, ch;
 	int offset;
 	char *name, *value = NULL, *p;
 
+	httpd_spool_clear(&vpn_client_upload_spool);
 	memset(post_buf, 0, sizeof(post_buf));
 	nvram_set("vpn_upload_type", "");
 	nvram_set("vpn_upload_unit", "");
@@ -15394,7 +16512,7 @@ do_vpnupload_post(char *url, FILE *stream, int len, char *boundary)
 		}
 	}
 
-	if (!(fifo = fopen(upload_fifo, "w")))
+	if (!(fifo = httpd_spool_create(&vpn_client_upload_spool)))
 		goto err;
 
 	while (len > 0) {
@@ -15408,18 +16526,22 @@ do_vpnupload_post(char *url, FILE *stream, int len, char *boundary)
 				break;
 		}
 
-		fputs(post_buf, fifo);
+		if (fputs(post_buf, fifo) == EOF)
+			goto err;
 	}
 
+	if (ferror(fifo) || fflush(fifo) != 0)
+		goto err;
+	vpn_client_upload_spool.complete = 1;
+	if (!httpd_spool_valid(&vpn_client_upload_spool))
+		goto err;
 	ret = 0;
-
-	fclose(fifo);
 	fifo = NULL;
 	/*printf("done\n");*/
 
 err:
-	if (fifo)
-		fclose(fifo);
+	if (ret != 0)
+		httpd_spool_clear(&vpn_client_upload_spool);
 
 	/* Slurp anything remaining in the request */
 	while (len-- > 0)
@@ -15438,7 +16560,7 @@ do_vpnupload_cgi(char *url, FILE *stream)
 	long unit;
 
 	if(!filetype || !vpn_upload_unit) {
-		unlink(VPN_CLIENT_UPLOAD);
+		httpd_spool_clear(&vpn_client_upload_spool);
 		return;
 	}
 
@@ -15451,13 +16573,15 @@ do_vpnupload_cgi(char *url, FILE *stream)
 #endif
 	ret = fcntl(fileno(stream), F_GETOWN, 0);
 
-	if (ret == 0)
+	if (ret == 0 && !httpd_spool_valid(&vpn_client_upload_spool))
+		nvram_set("vpn_upload_state", "err");
+	else if (ret == 0)
 	{
 		//websApply(stream, "OvpnChecking.asp");
 
 		if(!strcmp(filetype, "ovpn")) {
 			reset_ovpn_setting(OVPN_TYPE_CLIENT, unit, 0);
-			ret = read_config_file(VPN_CLIENT_UPLOAD, unit);
+			ret = read_config_file(vpn_client_upload_spool.path, unit);
 			if (ret < 0)
 				nvram_set("vpn_upload_state", "err");
 			else
@@ -15465,37 +16589,56 @@ do_vpnupload_cgi(char *url, FILE *stream)
 			nvram_commit();
 		}
 		else if(!strcmp(filetype, "ca")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CA, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CA_CERT));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CA, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CA_CERT));
+			}
 		}
 		else if(!strcmp(filetype, "cert")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CERT, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CERT));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CERT, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CERT));
+			}
 		}
 		else if(!strcmp(filetype, "extra")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_EXTRA, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_EXTRA));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_EXTRA, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_EXTRA));
+			}
 		}
 		else if(!strcmp(filetype, "key")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_KEY, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_KEY));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_KEY, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_KEY));
+			}
 		}
 		else if(!strcmp(filetype, "static")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_STATIC, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_STATIC));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_STATIC, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_STATIC));
+			}
 		}
 		else if(!strcmp(filetype, "ccrl")) {
-			set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CRL, NULL, VPN_CLIENT_UPLOAD);
-			state = nvram_get_int("vpn_upload_state");
-			nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CRL));
+			if (set_ovpn_key(OVPN_TYPE_CLIENT, unit, OVPN_CLIENT_CRL, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
+			else {
+				state = nvram_get_int("vpn_upload_state");
+				nvram_set_int("vpn_upload_state", state & (~VPN_UPLOAD_NEED_CRL));
+			}
 		}
 		else if(!strcmp(filetype, "scrl")) {
-			set_ovpn_key(OVPN_TYPE_SERVER, unit, OVPN_SERVER_CRL, NULL, VPN_CLIENT_UPLOAD);
+			if (set_ovpn_key(OVPN_TYPE_SERVER, unit, OVPN_SERVER_CRL, NULL, vpn_client_upload_spool.path) != 0)
+				nvram_set("vpn_upload_state", "err");
 		}
 
 	}
@@ -15503,19 +16646,39 @@ do_vpnupload_cgi(char *url, FILE *stream)
 	{
 		//websApply(stream, "OvpnError.asp");
 	}
-	unlink(VPN_CLIENT_UPLOAD);
+	httpd_spool_clear(&vpn_client_upload_spool);
 }
 
 static void
 do_server_ovpn_file(char *url, FILE *stream)
 {
 	char cmd[1024];
-	memset(cmd, 0, sizeof(cmd));
+	char export_dir[] = "/tmp/server-ovpn-XXXXXX";
+	char export_file[sizeof(export_dir) + sizeof("/server_ovpn.cert")];
+	struct stat st;
+	int fd;
+
 	if (check_if_dir_exist(JFFS_OPENVPN)) {
 		int i, unit;
 		char filename[32];
 		char file_path[128];
-		snprintf(cmd, sizeof(cmd), "tar czf %s -C %s", OPENVPN_EXPORT_FILE, JFFS_OPENVPN);
+		if (!mkdtemp(export_dir))
+			return;
+		if (lstat(export_dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+		    st.st_uid != 0 || (st.st_mode & 077) != 0)
+			goto cleanup;
+		snprintf(export_file, sizeof(export_file), "%s/server_ovpn.cert", export_dir);
+		fd = open(export_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (fd < 0)
+			goto cleanup;
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+		    st.st_nlink != 1 || fchmod(fd, 0600) != 0) {
+			close(fd);
+			goto cleanup;
+		}
+		if (close(fd) != 0)
+			goto cleanup;
+		snprintf(cmd, sizeof(cmd), "tar czf %s -C %s", export_file, JFFS_OPENVPN);
 		char *lists[] = {
 			"ca",
 			"ca_key",
@@ -15525,7 +16688,7 @@ do_server_ovpn_file(char *url, FILE *stream)
 			"dh",
 			"key",
 			"crl",
-			"extra"
+			"extra",
 			"static",
 			NULL
 		};
@@ -15539,10 +16702,15 @@ do_server_ovpn_file(char *url, FILE *stream)
 				strlcat(cmd, filename, sizeof(cmd));
 			}
 		}
-		system(cmd);
-		do_file(OPENVPN_EXPORT_FILE, stream);
-		unlink(OPENVPN_EXPORT_FILE);
+		if (system(cmd) == 0)
+			do_file(export_file, stream);
+		unlink(export_file);
+		rmdir(export_dir);
 	}
+	return;
+
+cleanup:
+	rmdir(export_dir);
 }
 
 static void
@@ -15550,35 +16718,57 @@ do_upload_server_ovpn_cert_post(char *url, FILE *stream, int len, char *boundary
 {
 	char upload_fifo[] = OPENVPN_UPLOAD_FILE;
 	FILE *fifo = NULL;
-	int ret = EINVAL, ch, i;
-	int iCurrentBufLen = 0;
+	struct stat st;
+	int ret = EINVAL, ch, i, fd = -1, csrf_seen = 0, file_seen = 0, boundary_found = 0;
+	size_t boundary_length, marker_length, pending_length = 0;
 	char post_buf[1024];
+	char marker[256], pending[256];
 	int limit_file_size = 102400;//10kb
 
 	memset(post_buf, 0, sizeof(post_buf));
-
-	if (!check_if_dir_exist(OPENVPN_UPLOAD_FLODER))
-		mkdir(OPENVPN_UPLOAD_FLODER, 0755);
+	openvpn_upload_csrf_valid = 0;
+	nvram_set("upload_server_ovpn_cert_temp", "0");
 
 	while (len > 0) {
 		if (!fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream)) {
-			nvram_set("upload_server_ovpn_cert_temp", "0");
 			goto err;
 		}
 
 		len -= strlen(post_buf);
 
 		if (!strncasecmp(post_buf, "Content-Disposition:", 20)){
-			if(strstr(post_buf, "name=\"import_cert_file\"")){
+			if (strstr(post_buf, "name=\"csrf_token\"") && !csrf_seen) {
+				while (len > 0) {
+					if (!fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream))
+						goto err;
+					len -= strlen(post_buf);
+					if (!strcmp(post_buf, "\n") || !strcmp(post_buf, "\r\n"))
+						break;
+				}
+				if (!len || !fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream))
+					goto err;
+				len -= strlen(post_buf);
+				i = strcspn(post_buf, "\r\n");
+				post_buf[i] = '\0';
+				if (!httpd_check_csrf_token(post_buf))
+					goto err;
+				csrf_seen = 1;
+				openvpn_upload_csrf_valid = 1;
+			}
+			else if (strstr(post_buf, "name=\"import_cert_file\"")) {
+				if (!csrf_seen)
+					goto err;
+				file_seen = 1;
 				break;
 			}
 		}
 	}
+	if (!csrf_seen || !file_seen)
+		goto err;
 
 	/* Skip boundary and headers */
 	while (len > 0) {
 		if (!fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream)) {
-			nvram_set("upload_server_ovpn_cert_temp", "0");
 			goto err;
 		}
 
@@ -15588,34 +16778,61 @@ do_upload_server_ovpn_cert_post(char *url, FILE *stream, int len, char *boundary
 		}
 	}
 
-	if (!(fifo = fopen(upload_fifo, "wb"))) {
-		nvram_set("upload_server_ovpn_cert_temp", "0");
+	if (len > limit_file_size)
+		goto err;
+	if (!boundary || !*boundary)
+		goto err;
+	if (*boundary == '"')
+		++boundary;
+	boundary_length = strcspn(boundary, "\";\r\n");
+	if (!boundary_length || boundary_length + 4 >= sizeof(marker))
+		goto err;
+	memcpy(marker, "\r\n--", 4);
+	memcpy(marker + 4, boundary, boundary_length);
+	marker_length = boundary_length + 4;
+	if (lstat(OPENVPN_UPLOAD_FLODER, &st) != 0) {
+		if (errno != ENOENT || mkdir(OPENVPN_UPLOAD_FLODER, 0700) != 0)
+			goto err;
+	}
+	if (lstat(OPENVPN_UPLOAD_FLODER, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+	    chmod(OPENVPN_UPLOAD_FLODER, 0700) != 0)
+		goto err;
+	fd = open(upload_fifo, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0 || fchmod(fd, 0600) != 0 || !(fifo = fdopen(fd, "wb"))) {
+		if (fd >= 0 && !fifo)
+			close(fd);
+		fd = -1;
 		goto err;
 	}
+	fd = -1;
 
-	if ( len > limit_file_size ) {
-		nvram_set("upload_server_ovpn_cert_temp", "0");
-		goto err;
-	}
-
-	while ( len > 0 ) {
-		//get the current buffer length of stream
-		iCurrentBufLen = fread(post_buf, 1, MIN(len, sizeof(post_buf)), stream);
-		for (i=0; i<iCurrentBufLen; i++) {
-			/* Skip last boundary, \r\n------ */
-			if ((unsigned char)post_buf[i] == 0x0d && (unsigned char)post_buf[i+1] == 0x0a &&
-				(unsigned char)post_buf[i+2] == 0x2d && (unsigned char)post_buf[i+3] == 0x2d) {
-				break;
-			}
-			else {
-				fputc(post_buf[i], fifo);
-			}
+	while (len > 0) {
+		int byte = fgetc(stream);
+		if (byte == EOF)
+			goto err;
+		--len;
+		pending[pending_length++] = byte;
+		while (pending_length && memcmp(pending, marker, pending_length)) {
+			if (fputc(pending[0], fifo) == EOF)
+				goto err;
+			memmove(pending, pending + 1, --pending_length);
 		}
-
-		len -= iCurrentBufLen;
+		if (pending_length == marker_length) {
+			boundary_found = 1;
+			break;
+		}
 	}
+	if (!boundary_found || ferror(fifo))
+		goto err;
+	if (fclose(fifo) != 0) {
+		fifo = NULL;
+		goto err;
+	}
+	fifo = NULL;
 	nvram_set("upload_server_ovpn_cert_temp", "1");
 err:
+	if (fd >= 0)
+		close(fd);
 	if (fifo)
 		fclose(fifo);
 
@@ -15632,9 +16849,11 @@ err:
 static void
 do_upload_server_ovpn_cert_cgi(char *url, FILE *stream)
 {
+	if (!openvpn_upload_csrf_valid) {
+		websWrite(stream, "<script>parent.callback_upload_cert(0);</script>\n");
+		return;
+	}
 	if (nvram_get_int("upload_server_ovpn_cert_temp")) {
-		char cmd[1024];
-		memset(cmd, 0, sizeof(cmd));
 		if (check_if_dir_exist(OPENVPN_UPLOAD_FLODER)) {
 			if(check_if_file_exist(OPENVPN_UPLOAD_FILE)) {
 				int i, unit;
@@ -15648,25 +16867,27 @@ do_upload_server_ovpn_cert_cgi(char *url, FILE *stream)
 					"dh",
 					"key",
 					"crl",
-					"extra"
+					"extra",
 					"static",
 					NULL
 				};
-				snprintf(cmd, sizeof(cmd), "tar -xzf %s -C %s", OPENVPN_UPLOAD_FILE, OPENVPN_UPLOAD_FLODER);
-				system(cmd);
-
 				unit = nvram_get_int("vpn_server_unit");
-				for (i = 0; i < ARRAY_SIZE(lists) && lists[i] != NULL; ++i) {
-					memset(file_path, 0, sizeof(file_path));
-					snprintf(file_path, sizeof(file_path), "%s/vpn_crt_server%d_%s", OPENVPN_UPLOAD_FLODER, unit, lists[i]);
-					if(check_if_file_exist(file_path)) {
-						eval("mv", "-f", file_path, JFFS_OPENVPN);
+				if (openvpn_extract_server_cert_archive(unit) == 0) {
+					char cmd[32];
+					for (i = 0; i < ARRAY_SIZE(lists) && lists[i] != NULL; ++i) {
+						memset(file_path, 0, sizeof(file_path));
+						snprintf(file_path, sizeof(file_path), "%s/vpn_crt_server%d_%s", OPENVPN_UPLOAD_FLODER, unit, lists[i]);
+						if(check_if_file_exist(file_path))
+							eval("mv", "-f", file_path, JFFS_OPENVPN);
 					}
+					websWrite(stream, "<script>parent.callback_upload_cert(1);</script>\n");
+					snprintf(cmd, sizeof(cmd), "restart_vpnserver%d", unit);
+					notify_rc(cmd);
+					notify_rc("restart_chpass");
 				}
-				websWrite(stream, "<script>parent.callback_upload_cert(1);</script>\n");
-				snprintf(cmd, sizeof(cmd), "restart_vpnserver%d", unit);
-				notify_rc(cmd);
-				notify_rc("restart_chpass");
+				else {
+					websWrite(stream, "<script>parent.callback_upload_cert(0);</script>\n");
+				}
 			}
 			else {
 				websWrite(stream, "<script>parent.callback_upload_cert(0);</script>\n");
@@ -16084,11 +17305,16 @@ do_upload_cert_key_cgi(char *url, FILE *stream)
 static void
 do_download_cert_key_cgi(char *url, FILE *stream)//for DUT
 {
-	int i, len;
-	char **v, *argv[20] = { "tar", "chf", "/tmp/cert_key.tar", "-C", "/etc", NULL };
+	int i, len, ret;
+	struct httpd_restore_spool cert_spool = { { 0 } };
+	char **v, *argv[20] = { "tar", "chf", NULL, "-C", "/etc", NULL };
 	char *p, **f, **fn;
 	char *cert_fn[] = { HTTPD_CERT, HTTPD_KEY, NULL };
 	char *cacert_fn[] = { HTTPD_ROOTCA_CERT, HTTPD_ROOTCA_KEY, NULL };
+
+	if (!httpd_spool_create(&cert_spool))
+		return;
+	argv[2] = cert_spool.path;
 
 	for (i = 0, v = &argv[0]; i < ARRAY_SIZE(argv) && *v; ++v, ++i)
 		;
@@ -16111,24 +17337,38 @@ do_download_cert_key_cgi(char *url, FILE *stream)//for DUT
 
 	if (!len) {
 		_dprintf("%s: argv too small!\n", __func__);
+		httpd_spool_clear(&cert_spool);
 		return;
 	}
+	if (fclose(cert_spool.file) != 0) {
+		cert_spool.file = NULL;
+		httpd_spool_clear(&cert_spool);
+		return;
+	}
+	cert_spool.file = NULL;
 
 	*v++ = NULL;
-	_eval(argv, NULL, 0 , NULL);
-	do_file("/tmp/cert_key.tar", stream);
+	ret = _eval(argv, NULL, 0, NULL);
+	if (!ret)
+		do_file(cert_spool.path, stream);
+	httpd_spool_clear(&cert_spool);
 }
 
 static void
 do_download_cert_cgi(char *url, FILE *stream)//for browser
 {
-	eval("tar", "chf",
-		"/tmp/cert.tar",
-		"-C",
-		"/etc",
-		"cert.crt"
-		);
-	do_file("/tmp/cert.tar", stream);
+	struct httpd_restore_spool spool = { { 0 } };
+	int ret;
+
+	if (!httpd_spool_create(&spool))
+		return;
+	ret = eval("tar", "chf", spool.path, "-C", "/etc", "cert.crt");
+	if (!ret) {
+		spool.complete = 1;
+		if (httpd_spool_valid(&spool))
+			do_file(spool.path, stream);
+	}
+	httpd_spool_clear(&spool);
 }
 
 static void
@@ -16216,6 +17456,8 @@ static void
 prf_file(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, char_t *path, char_t *query)
 {
 	struct json_object *root = json_object_new_object();
+	struct httpd_restore_spool backup = { { 0 } };
+	int save_result;
 
 	do_json_decode(root);
 
@@ -16266,6 +17508,11 @@ prf_file(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, cha
 	else
 		HTTPD_DBG("invalid ddns_flag option\n");
 
+	if (!httpd_spool_create(&backup)) {
+		json_object_put(root);
+		return;
+	}
+
 	model_name = get_model();
 
 	if(model_name == MODEL_RTN56U){
@@ -16296,32 +17543,39 @@ prf_file(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, cha
 	nvram_commit();
 
 	if(rm_passwd_opt == 1){
-		sys_download_fb("/tmp/settings");
+		save_result = sys_download_fb(backup.path);
 	}
 	else if(!strcmp(mode_flag, "Router")){
-		sys_download("/tmp/settings");
+		save_result = sys_download(backup.path);
 	}
 	else if(!strcmp(mode_flag, "AP")){
-		sys_download_ap("/tmp/settings");
+		save_result = sys_download_ap(backup.path);
 	}
 	else if(!strcmp(mode_flag, "Repeater_2G")){
-		sys_download_rp_2g("/tmp/settings");
+		save_result = sys_download_rp_2g(backup.path);
 	}
 	else if(!strcmp(mode_flag, "Repeater_5G")){
-		sys_download_rp_5g("/tmp/settings");
+		save_result = sys_download_rp_5g(backup.path);
 	}
 #ifdef RTCONFIG_HAS_5G_2
 	else if(!strcmp(mode_flag, "Repeater_5G2")){
-		sys_download_rp_5g2("/tmp/settings");
+		save_result = sys_download_rp_5g2(backup.path);
 	}
 #endif
 	else{
-		sys_download("/tmp/settings");
+		save_result = sys_download(backup.path);
 	}
 
 	if(ddns_opt == 0){
 		nvram_set("ddns_hostname_x", ddns_hostname_tmp);
 		nvram_commit();
+	}
+
+	backup.complete = save_result == 0;
+	if (!httpd_spool_valid(&backup)) {
+		httpd_spool_clear(&backup);
+		json_object_put(root);
+		return;
 	}
 
 #if defined(RTCONFIG_SAVEJFFS)
@@ -16341,7 +17595,7 @@ prf_file(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, cha
 		}
 		fp = popen(cmd, "r");
 		if (fp != NULL) {
-			r = append_jffs_cfgs(fp, "/tmp/settings");
+			r = append_jffs_cfgs(fp, backup.path);
 			pclose(fp);
 			if (r != 0) {
 				logmessage("savejffs", "append configurations in /jffs to setting file fail. (return %d)", r);
@@ -16353,7 +17607,9 @@ prf_file(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_t *url, cha
 	}
 #endif
 
-	do_file("/tmp/settings", wp);
+	if (httpd_spool_valid(&backup))
+		do_file(backup.path, wp);
+	httpd_spool_clear(&backup);
 	
 	json_object_put(root);
 }
@@ -16364,12 +17620,64 @@ do_prf_file(char *url, FILE *stream)
     prf_file(stream, NULL, NULL, 0, url, NULL, NULL);
 }
 
+#define HTTPD_TAR_MAX_MEMBERS 16
+
+/* BusyBox tar exits non-zero when any listed member is missing, and the
+ * optional logs and icon folders often are. Archive only what exists, so the
+ * export still succeeds and a real tar failure is still reported. Relative
+ * members are resolved against directory (tar's -C). */
+static int
+httpd_tar_existing(const char *archive, const char *directory,
+		   const char *const *members, size_t count)
+{
+	char *argv[5 + HTTPD_TAR_MAX_MEMBERS + 1];
+	char path[PATH_MAX];
+	const char *check;
+	struct stat st;
+	size_t argc = 0, first, i;
+
+	if (count > HTTPD_TAR_MAX_MEMBERS)
+		return -1;
+	argv[argc++] = "tar";
+	argv[argc++] = "cf";
+	argv[argc++] = (char *)archive;
+	if (directory) {
+		argv[argc++] = "-C";
+		argv[argc++] = (char *)directory;
+	}
+	first = argc;
+	for (i = 0; i < count; i++) {
+		check = members[i];
+		if (check[0] != '/') {
+			if (!directory || snprintf(path, sizeof(path), "%s/%s", directory, check) >= sizeof(path))
+				continue;
+			check = path;
+		}
+		if (lstat(check, &st) == 0)
+			argv[argc++] = (char *)members[i];
+	}
+	if (argc == first)
+		return -1;
+	argv[argc] = NULL;
+	return _eval(argv, NULL, 0, NULL);
+}
+
 static void
 do_uploadIconFile_file(char *url, FILE *stream)
 {
-	system("tar cvf /tmp/IconFile.tar /jffs/usericon /tmp/upnpicon");
-	do_file("/tmp/IconFile.tar", stream);
-	unlink("/tmp/IconFile.tar");
+	static const char *const members[] = { "/jffs/usericon", "/tmp/upnpicon" };
+	struct httpd_restore_spool spool = { { 0 } };
+	int ret;
+
+	if (!httpd_spool_create(&spool))
+		return;
+	ret = httpd_tar_existing(spool.path, NULL, members, sizeof(members) / sizeof(members[0]));
+	if (!ret) {
+		spool.complete = 1;
+		if (httpd_spool_valid(&spool))
+			do_file(spool.path, stream);
+	}
+	httpd_spool_clear(&spool);
 }
 
 #ifdef RTCONFIG_IPSEC
@@ -16540,28 +17848,48 @@ err:
 
 	fcntl(fileno(stream), F_SETOWN, -ret);	
 }
+static int ipsec_upload_complete;
+
+int
+httpd_ipsec_upload_ok(void)
+{
+	return ipsec_upload_complete;
+}
+
+static int
+ipsec_upload_profile_valid(const char *value)
+{
+	const char *digit;
+
+	if (strncmp(value, "ipsec_profile_", 14) != 0 ||
+	    strlen(value) <= 14 || strlen(value) >= 32)
+		return 0;
+	for (digit = value + 14; *digit; digit++) {
+		if (*digit < '0' || *digit > '9')
+			return 0;
+	}
+	return 1;
+}
+
 static void
 do_ipsecupload_post(char *url, FILE *stream, int len, char *boundary)
 {
-	char *filetype = nvram_safe_get("ipsec_profile_item");
-
-	//Check folder exist or not
-	if(!check_if_dir_exist(JFFS_IPSEC))
-		mkdir(JFFS_IPSEC, 0755);	
-
-	char upload_fifo[32];
+	char upload_fifo[64];
+	char temporary[] = "/jffs/ipsec/.upload-XXXXXX";
+	char marker[256];
+	char profile[32] = "";
 	FILE *fifo = NULL;
-	int ret = EINVAL, ch;
-	int offset;
-	char *name, *value, *p;
-	char filename[32];
-	memset(filename, 0, 32);
-	memset(upload_fifo, 0, 32);
+	int ch, fd = -1;
+	int path_length;
+	int boundary_found = 0, headers_found = 0;
+	struct stat directory;
+	char *end;
 
-	snprintf(filename, sizeof(filename), "/jffs/ipsec/%s.crt", filetype);
-
+	ipsec_upload_complete = 0;
 	memset(post_buf, 0, sizeof(post_buf));
-	nvram_set("ipsec_profile_item", "");
+	if (!boundary || !*boundary || strlen(boundary) > sizeof(marker) - 7)
+		goto err;
+	snprintf(marker, sizeof(marker), "--%s", boundary);
 	
 	/* Look for our part */
 	while (len > 0) {
@@ -16574,41 +17902,32 @@ do_ipsecupload_post(char *url, FILE *stream, int len, char *boundary)
 			if(strstr(post_buf, "name=\"file\""))
 				break;
 			else if(strstr(post_buf, "name=\"ipsec_profile_item\"")) {
-				offset = strlen(post_buf);
-				if(fgets(post_buf+offset, MIN(len + 1, sizeof(post_buf)-offset), stream))
-				{
-					len -= strlen(post_buf) - offset;
-					offset = strlen(post_buf);
-				}
-				if(fgets(post_buf+offset, MIN(len + 1, sizeof(post_buf)-offset), stream))
-				{
-					len -= strlen(post_buf) - offset;
-					p = post_buf;
-					name = strstr(p, "\"") + 1;
-					if(name)
-					{
-						p = strstr(name, "\"");
-						if(p)
-						{
-							*(p++) = '\0';
-							value = strstr(p, "\r\n\r\n") + 4;
-							if(value)
-							{
-								p = strstr(value, "\r");
-								if(p)
-								{
-									*p = '\0';
-								}
-								_dprintf("%s=%s\n", name, value);
-								nvram_set(name, value);
-								snprintf(upload_fifo, sizeof(upload_fifo), "/jffs/ipsec/%s.crt", value);
-							}
-						}
-					}
-				}
+				if (*profile || strcasecmp(post_buf,
+				    "Content-Disposition: form-data; name=\"ipsec_profile_item\"\r\n") != 0)
+					goto err;
+				if (len <= 0 || !fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream))
+					goto err;
+				len -= strlen(post_buf);
+				if (strcmp(post_buf, "\r\n") != 0)
+					goto err;
+				if (len <= 0 || !fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream))
+					goto err;
+				len -= strlen(post_buf);
+				end = strstr(post_buf, "\r\n");
+				if (!end || end[2] != '\0')
+					goto err;
+				*end = '\0';
+				if (!ipsec_upload_profile_valid(post_buf))
+					goto err;
+				strlcpy(profile, post_buf, sizeof(profile));
 			}
 		}
 	}
+	if (!*profile || len <= 0)
+		goto err;
+	path_length = snprintf(upload_fifo, sizeof(upload_fifo), "/jffs/ipsec/%s.crt", profile);
+	if (path_length < 0 || path_length >= sizeof(upload_fifo))
+		goto err;
 	
 	/* Skip boundary and headers */
 	while (len > 0) {
@@ -16618,12 +17937,29 @@ do_ipsecupload_post(char *url, FILE *stream, int len, char *boundary)
 
 		len -= strlen(post_buf);
 		if (!strcmp(post_buf, "\n") || !strcmp(post_buf, "\r\n")) {
+			headers_found = 1;
 			break;
 		}
 	}
 
-	if (!(fifo = fopen(upload_fifo, "w")))
+	if (!headers_found || len <= 0)
 		goto err;
+	if (lstat("/jffs", &directory) != 0 || !S_ISDIR(directory.st_mode) ||
+	    directory.st_uid != 0 || (directory.st_mode & 0022))
+		goto err;
+	if (mkdir("/jffs/ipsec", 0700) != 0 && errno != EEXIST)
+		goto err;
+	if (lstat("/jffs/ipsec", &directory) != 0 || !S_ISDIR(directory.st_mode) ||
+	    directory.st_uid != 0 || (directory.st_mode & 0022))
+		goto err;
+	fd = mkstemp(temporary);
+	if (fd < 0)
+		goto err;
+	if (!(fifo = fdopen(fd, "w"))) {
+		close(fd);
+		unlink(temporary);
+		goto err;
+	}
 
 	while (len > 0) {
 		if (!fgets(post_buf, MIN(len + 1, sizeof(post_buf)), stream)) {
@@ -16631,52 +17967,51 @@ do_ipsecupload_post(char *url, FILE *stream, int len, char *boundary)
 		}
 		len -= strlen(post_buf);
 
-		if(boundary) {
-			if (strstr(post_buf, boundary))
-				break;
+		if (strncmp(post_buf, marker, strlen(marker)) == 0 &&
+		    (!strcmp(post_buf + strlen(marker), "\r\n") ||
+		     !strcmp(post_buf + strlen(marker), "--\r\n"))) {
+			boundary_found = 1;
+			break;
 		}
-		fputs(post_buf, fifo);
+		if (fputs(post_buf, fifo) == EOF)
+			goto err;
 	}
 
-	ret = 0;
-
-	fclose(fifo);
+	if (!boundary_found)
+		goto err;
+	ch = fclose(fifo);
 	fifo = NULL;
+	if (ch != 0 || rename(temporary, upload_fifo) != 0)
+		goto err;
+	nvram_set("ipsec_profile_item", profile);
+	ipsec_upload_complete = 1;
 	
 	/*printf("done\n");*/
 
 err:
 	if (fifo)
 		fclose(fifo);
+	if (fd >= 0 && !ipsec_upload_complete)
+		unlink(temporary);
 
 	/* Slurp anything remaining in the request */
 	while (len-- > 0)
 		if((ch = fgetc(stream)) == EOF)
 			break;
 
-	fcntl(fileno(stream), F_SETOWN, -ret);
-	
 }
 static void
 do_ipsecupload_cgi(char *url, FILE *stream) {
-	int ret;
 	char *index;
 	char name[32];
-	char ca_name[16];
-	char ca_file_name[40];
+	char ca_name[48];
+	char ca_file_name[64];
 	memset(name, 0, 32);
-	memset(ca_name, 0, 16);
-	memset(ca_file_name, 0, 40);
+	memset(ca_name, 0, sizeof(ca_name));
+	memset(ca_file_name, 0, sizeof(ca_file_name));
 
 	strlcpy(name, nvram_safe_get("ipsec_profile_item"), sizeof(name));
-#ifdef RTCONFIG_HTTPS
-	if(do_ssl)
-		ret = fcntl(ssl_stream_fd , F_GETOWN, 0);
-	else
-#endif
-	ret = fcntl(fileno(stream), F_GETOWN, 0);
-
-	if (ret == 0) {
+	if (ipsec_upload_complete && ipsec_upload_profile_valid(name)) {
 			index = strtok(name, "_");//ipsec
 			index = strtok(NULL, "_");//profile
 			index = strtok(NULL, "_");//index
@@ -16922,6 +18257,25 @@ do_get_ipsec_clientlist_cgi(char *url, FILE *stream)
 		json_object_put(ig_obj);
 }
 
+static int
+ipsec_client_name_valid(const char *name)
+{
+	const unsigned char *character;
+	size_t length = strlen(name);
+
+	if(length == 0 || length > 64)
+		return 0;
+	for(character = (const unsigned char *)name; *character; character++){
+		if(!((*character >= 'a' && *character <= 'z') ||
+		     (*character >= 'A' && *character <= 'Z') ||
+		     (*character >= '0' && *character <= '9') ||
+		     *character == '_' || *character == '-' ||
+		     *character == '.' || *character == '@'))
+			return 0;
+	}
+	return 1;
+}
+
 static void
 do_set_ipsec_clientlist_cgi(char *url, FILE *stream)
 {
@@ -16955,6 +18309,10 @@ do_set_ipsec_clientlist_cgi(char *url, FILE *stream)
 				ret = HTTP_OVER_MAX_RULE_LIMIT;
 				goto FINISH;
 			}
+			if(!ipsec_client_name_valid(key)){
+				ret = HTTP_INVALID_INPUT;
+				goto FINISH;
+			}
 
 			if(json_object_object_get_ex(val, "passwd", &passwd_obj) && json_object_object_get_ex(val, "ver", &version_obj))
 			{
@@ -16979,6 +18337,10 @@ do_set_ipsec_clientlist_cgi(char *url, FILE *stream)
 
 			if((vstrsep(word, ">", &name, &passwd, &version)) != 3)
 				continue;
+			if(!ipsec_client_name_valid(name)){
+				ret = HTTP_INVALID_INPUT;
+				goto FINISH;
+			}
 
 			snprintf(client_buf, sizeof(client_buf), "<%s>%s", name, passwd);
 			if(safe_atoi(version) & 1)
@@ -17002,6 +18364,73 @@ FINISH:
 	if(json_root)
 		json_object_put(json_root);
 	websWrite(stream, "{\"statusCode\":\"%d\"}", ret);
+}
+
+static int
+ipsec_auth_method_key_valid(const char *key)
+{
+	const unsigned char *character;
+
+	if(strlen(key) > 32)
+		return 0;
+	for(character = (const unsigned char *)key; *character; character++){
+		if(!((*character >= 'a' && *character <= 'z') ||
+		     (*character >= 'A' && *character <= 'Z') ||
+		     (*character >= '0' && *character <= '9') ||
+		     strchr("._+-@:/=", *character)))
+			return 0;
+	}
+	return 1;
+}
+
+static int
+ipsec_virtual_subnet_normalize(const char *input, char *output, size_t output_size)
+{
+	char address[32] = {0};
+	char candidate[32] = {0};
+	char *prefix;
+	struct in_addr parsed_address;
+	unsigned int prefix_length = 0;
+	const unsigned char *character;
+	int dots = 0;
+	int written;
+
+	if(strlen(input) == 0 || strlen(input) >= sizeof(address))
+		return 0;
+	strlcpy(address, input, sizeof(address));
+	prefix = strchr(address, '/');
+	if(prefix){
+		*prefix++ = '\0';
+		if(!*prefix)
+			return 0;
+		for(character = (const unsigned char *)prefix; *character; character++){
+			if(*character < '0' || *character > '9')
+				return 0;
+			prefix_length = prefix_length * 10 + (*character - '0');
+			if(prefix_length > 32)
+				return 0;
+		}
+	}
+	if(inet_pton(AF_INET, address, &parsed_address) == 1){
+		if(prefix)
+			written = snprintf(output, output_size, "%s/%u", address, prefix_length);
+		else
+			written = snprintf(output, output_size, "%s/32", address);
+		return written >= 0 && (size_t)written < output_size;
+	}
+	if(prefix)
+		return 0;
+	for(character = (const unsigned char *)address; *character; character++){
+		if(*character == '.')
+			dots++;
+		else if(*character < '0' || *character > '9')
+			return 0;
+	}
+	if(dots != 2 || snprintf(candidate, sizeof(candidate), "%s.0", address) >= sizeof(candidate) ||
+	   inet_pton(AF_INET, candidate, &parsed_address) != 1)
+		return 0;
+	written = snprintf(output, output_size, "%s.0/24", address);
+	return written >= 0 && (size_t)written < output_size;
 }
 
 static void
@@ -17121,13 +18550,16 @@ do_set_ipsec_profile_cgi(char *url, FILE *stream)
 {
 	int ret = 200;
 	char ipsec_profile_1[1024] = {0}, ipsec_profile_2[1024] = {0}, sambalist[128] = {0}, sambalist_tmp[128] = {0}, remote_id[128] = {0};
-	char ipsec_profile_tmp[1024] = {0}, tmp_str[128] = {0};
+	char ipsec_profile_tmp[1024] = {0};
+	char *profile_fields[43] = {0}, *profile_next;
+	int profile_count = 0;
 
 	char *ipsec_server_enable_ptr = NULL, *auth_method_key_ptr = NULL, *dead_peer_detection_ptr = NULL, *ipsec_dpd_ptr = NULL, *virtual_subnet_ptr = NULL;
 	char *do_rc = NULL, *samba_dns1_ptr = NULL, *samba_dns2_ptr = NULL, *samba_win1_ptr = NULL, *samba_win2_ptr = NULL;
 	char *samba_dns1_ptr_t = NULL, *samba_dns2_ptr_t = NULL, *samba_win1_ptr_t = NULL, *samba_win2_ptr_t = NULL;
 
-	char ipsec_server_enable[2] = {0}, auth_method_key[33] = {0}, dead_peer_detection[2] = {0}, ipsec_dpd[4] = {0}, virtual_subnet[12] = {0};
+	char ipsec_server_enable[2] = {0}, auth_method_key[33] = {0}, dead_peer_detection[2] = {0}, ipsec_dpd[4] = {0}, virtual_subnet[128] = {0};
+	char normalized_virtual_subnet[sizeof(virtual_subnet)] = {0};
 	char samba_dns1[16] = {0}, samba_dns2[16] = {0}, samba_win1[16] = {0}, samba_win2[16] = {0};
 
 	struct json_object *root = json_object_new_object();
@@ -17136,48 +18568,59 @@ do_set_ipsec_profile_cgi(char *url, FILE *stream)
 
 	do_rc = safe_get_cgi_json("do_rc", root);
 
-	strlcpy(ipsec_profile_tmp, nvram_safe_get("ipsec_profile_1"), sizeof(ipsec_profile_tmp));
-
-	if((ipsec_server_enable_ptr = get_cgi_json("ipsec_server_enable", root)) == NULL){
-		strlcpy(ipsec_server_enable, nvram_safe_get("ipsec_server_enable"), sizeof(tmp_str));
+	if(strlcpy(ipsec_profile_tmp, nvram_safe_get("ipsec_profile_1"), sizeof(ipsec_profile_tmp)) >= sizeof(ipsec_profile_tmp)){
+		ret = HTTP_INVALID_INPUT;
+		goto FINISH;
 	}
-	else
-		strlcpy(ipsec_server_enable, ipsec_server_enable_ptr, sizeof(ipsec_server_enable));
-
-	if((auth_method_key_ptr = get_cgi_json("auth_method_key", root)) == NULL){
-		memset(tmp_str, 0, sizeof(tmp_str));
-		get_string_in_62(ipsec_profile_tmp, 7, tmp_str, sizeof(tmp_str));
-		strlcpy(auth_method_key, tmp_str, sizeof(tmp_str));
+	if(*ipsec_profile_tmp){
+		profile_next = ipsec_profile_tmp;
+		while(profile_count < 43 && profile_next != NULL)
+			profile_fields[profile_count++] = strsep(&profile_next, ">");
+		if(profile_next != NULL || (profile_count != 38 && profile_count != 43)){
+			ret = HTTP_INVALID_INPUT;
+			goto FINISH;
+		}
 	}
-	else
-		strlcpy(auth_method_key, auth_method_key_ptr, sizeof(auth_method_key));
 
-	if((dead_peer_detection_ptr = get_cgi_json("dead_peer_detection", root)) == NULL){
-		memset(tmp_str, 0, sizeof(tmp_str));
-		get_string_in_62(ipsec_profile_tmp, 31, tmp_str, sizeof(tmp_str));
-		strlcpy(dead_peer_detection, tmp_str, sizeof(tmp_str));
+	if((ipsec_server_enable_ptr = get_cgi_json("ipsec_server_enable", root)) == NULL)
+		ipsec_server_enable_ptr = nvram_safe_get("ipsec_server_enable");
+	if((auth_method_key_ptr = get_cgi_json("auth_method_key", root)) == NULL)
+		auth_method_key_ptr = profile_fields[7];
+	if((dead_peer_detection_ptr = get_cgi_json("dead_peer_detection", root)) == NULL)
+		dead_peer_detection_ptr = profile_fields[31];
+	if((ipsec_dpd_ptr = get_cgi_json("ipsec_dpd", root)) == NULL)
+		ipsec_dpd_ptr = profile_fields[30];
+	if((virtual_subnet_ptr = get_cgi_json("virtual_subnet", root)) == NULL)
+		virtual_subnet_ptr = profile_fields[14];
+
+	if(!auth_method_key_ptr || !dead_peer_detection_ptr || !ipsec_dpd_ptr || !virtual_subnet_ptr ||
+	   strlen(ipsec_server_enable_ptr) >= sizeof(ipsec_server_enable) ||
+	   strlen(auth_method_key_ptr) >= sizeof(auth_method_key) ||
+	   strlen(dead_peer_detection_ptr) >= sizeof(dead_peer_detection) ||
+	   strlen(ipsec_dpd_ptr) >= sizeof(ipsec_dpd) ||
+	   strlen(virtual_subnet_ptr) >= sizeof(virtual_subnet)){
+		ret = HTTP_INVALID_INPUT;
+		goto FINISH;
 	}
-	else
-		strlcpy(dead_peer_detection, dead_peer_detection_ptr, sizeof(dead_peer_detection));
+	strlcpy(ipsec_server_enable, ipsec_server_enable_ptr, sizeof(ipsec_server_enable));
+	strlcpy(auth_method_key, auth_method_key_ptr, sizeof(auth_method_key));
+	strlcpy(dead_peer_detection, dead_peer_detection_ptr, sizeof(dead_peer_detection));
+	strlcpy(ipsec_dpd, ipsec_dpd_ptr, sizeof(ipsec_dpd));
+	strlcpy(virtual_subnet, virtual_subnet_ptr, sizeof(virtual_subnet));
 
-	if((ipsec_dpd_ptr = get_cgi_json("ipsec_dpd", root)) == NULL){
-		memset(tmp_str, 0, sizeof(tmp_str));
-		get_string_in_62(ipsec_profile_tmp, 30, tmp_str, sizeof(tmp_str));
-		strlcpy(ipsec_dpd, tmp_str, sizeof(tmp_str));
+	if(profile_fields[36]){
+		if(strlcpy(sambalist_tmp, profile_fields[36], sizeof(sambalist_tmp)) >= sizeof(sambalist_tmp) ||
+		   sambalist_tmp[0] != '<' ||
+		   vstrsep(sambalist_tmp+1, "<", &samba_dns1_ptr_t, &samba_dns2_ptr_t, &samba_win1_ptr_t, &samba_win2_ptr_t) != 4){
+			ret = HTTP_INVALID_INPUT;
+			goto FINISH;
+		}
 	}
-	else
-		strlcpy(ipsec_dpd, ipsec_dpd_ptr, sizeof(ipsec_dpd));
-
-	if((virtual_subnet_ptr = get_cgi_json("virtual_subnet", root)) == NULL){
-		memset(tmp_str, 0, sizeof(tmp_str));
-		get_string_in_62(ipsec_profile_tmp, 14, tmp_str, sizeof(tmp_str));
-		strlcpy(virtual_subnet, tmp_str, sizeof(tmp_str));
+	else if(!get_cgi_json("samba_dns1", root) || !get_cgi_json("samba_dns2", root) ||
+	        !get_cgi_json("samba_win1", root) || !get_cgi_json("samba_win2", root)){
+		ret = HTTP_INVALID_INPUT;
+		goto FINISH;
 	}
-	else
-		strlcpy(virtual_subnet, virtual_subnet_ptr, sizeof(virtual_subnet));
-
-	get_string_in_62(ipsec_profile_tmp, 36, sambalist_tmp, sizeof(sambalist_tmp));
-	vstrsep(sambalist_tmp+1, "<", &samba_dns1_ptr_t, &samba_dns2_ptr_t, &samba_win1_ptr_t, &samba_win2_ptr_t);
 
 	if((samba_dns1_ptr = get_cgi_json("samba_dns1", root)) == NULL)
 		strlcpy(samba_dns1, samba_dns1_ptr_t, sizeof(samba_dns1));
@@ -17199,7 +18642,8 @@ do_set_ipsec_profile_cgi(char *url, FILE *stream)
 	else
 		strlcpy(samba_win2, samba_win2_ptr, sizeof(samba_win2));
 
-	if(!isValidEnableOption(ipsec_server_enable, 1) || !isValidEnableOption(dead_peer_detection, 1)){
+	if((strcmp(ipsec_server_enable, "0") && strcmp(ipsec_server_enable, "1")) ||
+	   (strcmp(dead_peer_detection, "0") && strcmp(dead_peer_detection, "1"))){
 		HTTPD_DBG("invalid enabled option\n");
 		ret = HTTP_INVALID_ENABLE_OPT;
 		goto FINISH;
@@ -17219,6 +18663,12 @@ do_set_ipsec_profile_cgi(char *url, FILE *stream)
 		ret = HTTP_INVALID_IPADDR;
 		goto FINISH;
 	}
+	if(!ipsec_auth_method_key_valid(auth_method_key) ||
+	   !ipsec_virtual_subnet_normalize(virtual_subnet, normalized_virtual_subnet, sizeof(normalized_virtual_subnet))){
+		ret = HTTP_INVALID_INPUT;
+		goto FINISH;
+	}
+	strlcpy(virtual_subnet, normalized_virtual_subnet, sizeof(virtual_subnet));
 
 	snprintf(sambalist, sizeof(sambalist), "<%s<%s<%s<%s", samba_dns1, samba_dns2, samba_win1, samba_win2);
 	snprintf(ipsec_profile_1, sizeof(ipsec_profile_1), "4>Host-to-Net>null>null>wan>>1>%s>null>null>null>null>null>1>%s>null>1>null>null>0>null>null>null>1>>>eap-md5>1>500>4500>%s>%s>null>null>null>null>%s>1",
@@ -17434,15 +18884,12 @@ FINISH:
 static void
 do_networkmap_file(char *url, FILE *stream)
 {
-	system("cat nmp_client_list > /tmp/nmp_client_list.log");
-	system("nvram get asus_device_list > /tmp/asus_dev_list.log");
-	eval("tar", "cf",
-		"/tmp/networkmap.tar",
+	static const char *const members[] = {
 		"/tmp/upnp.log",
 		"/tmp/smb.log",
 		"/tmp/syslog.log",
-		"/tmp/nmp_client_list.log",
-		"/tmp/asus_dev_list.log",
+		"tmp/nmp_client_list.log",
+		"tmp/asus_dev_list.log",
 #ifdef RTCONFIG_UPNPC
 		"/tmp/upnpc_xml.log",
 #endif
@@ -17450,9 +18897,55 @@ do_networkmap_file(char *url, FILE *stream)
 		"/tmp/mDNSNetMonitor.log",
 #endif
 		"/jffs/usericon",
-		"/tmp/upnpicon");
-	do_file("/tmp/networkmap.tar", stream);
-	unlink("/tmp/networkmap.tar");
+		"/tmp/upnpicon"
+	};
+	struct httpd_restore_spool spool = { { 0 } };
+	char staging_directory[80] = "";
+	char client_path[80] = "", device_path[80] = "";
+	char command[256];
+	struct stat st;
+	int ret, staging_created = 0;
+
+	if (!httpd_spool_create(&spool))
+		return;
+	if (snprintf(staging_directory, sizeof(staging_directory), "%s/tmp", spool.directory) >= sizeof(staging_directory)) {
+		staging_directory[0] = '\0';
+		goto cleanup;
+	}
+	if (mkdir(staging_directory, 0700) != 0) {
+		staging_directory[0] = '\0';
+		goto cleanup;
+	}
+	staging_created = 1;
+	if (lstat(staging_directory, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != 0 || (st.st_mode & 077) != 0)
+		goto cleanup;
+	if (httpd_spool_reserve(&spool, "tmp/nmp_client_list.log", client_path,
+				sizeof(client_path)) != 0 ||
+	    httpd_spool_reserve(&spool, "tmp/asus_dev_list.log", device_path,
+				sizeof(device_path)) != 0)
+		goto cleanup;
+	/* nmp_client_list is an nvram variable, not a file in httpd's directory. */
+	if (snprintf(command, sizeof(command), "nvram get nmp_client_list > %s", client_path) >= sizeof(command) ||
+	    system(command) != 0)
+		goto cleanup;
+	if (snprintf(command, sizeof(command), "nvram get asus_device_list > %s", device_path) >= sizeof(command) ||
+	    system(command) != 0)
+		goto cleanup;
+	ret = httpd_tar_existing(spool.path, spool.directory, members, sizeof(members) / sizeof(members[0]));
+	if (!ret) {
+		spool.complete = 1;
+		if (httpd_spool_valid(&spool))
+			do_file(spool.path, stream);
+	}
+cleanup:
+	if (client_path[0])
+		unlink(client_path);
+	if (device_path[0])
+		unlink(device_path);
+	if (staging_created)
+		rmdir(staging_directory);
+	httpd_spool_clear(&spool);
 }
 
 static void
@@ -17480,8 +18973,18 @@ do_dnsnet_file(char *url, FILE *stream)
 static void
 do_prf_ovpn_file(char *url, FILE *stream)
 {
+	char path[64];
+	int unit;
+
+	if (!strcmp(url, "client1.ovpn"))
+		unit = 1;
+	else if (!strcmp(url, "client2.ovpn"))
+		unit = 2;
+	else
+		return;
 	nvram_commit();
-	do_file(url, stream);
+	snprintf(path, sizeof(path), "/etc/openvpn/server%d/client.ovpn", unit);
+	do_file(path, stream);
 }
 
 #ifdef RTCONFIG_DSL_TCLINUX
@@ -17538,7 +19041,7 @@ deleteOfflineClient(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg, char_
 	mac_str[i] = '\0';
 
 	lock = file_lock("networkmap");
-	shm_client_info_id = shmget((key_t)SHMKEY_LAN, sizeof(CLIENT_DETAIL_INFO_TABLE), 0666|IPC_CREAT);
+	shm_client_info_id = get_client_info_shm((key_t)SHMKEY_LAN);
 	if (shm_client_info_id == -1){
 		fprintf(stderr,"shmget failed\n");
 		file_unlock(lock);
@@ -19149,7 +20652,7 @@ b64_decode( const char* str, unsigned char* space, int size )
     phase = 0;
     for ( cp = str; *cp != '\0'; ++cp )
 	{
-	d = b64_decode_table[(int)*cp];
+	d = b64_decode_table[(unsigned char)*cp];
 	if ( d != -1 )
 	    {
 	    switch ( phase )
@@ -19600,16 +21103,73 @@ FINISH:
 unsigned int login_fail_num = 0;
 #endif
 
+void
+httpd_login_notify(const char *address)
+{
+#ifdef RTCONFIG_NOTIFICATION_CENTER
+	char event[INET6_ADDRSTRLEN + 16];
+#endif
+	logmessage("httpd login lock", "Detect abnormal logins at %d times from %s in login.", DEFAULT_LOGIN_MAX_NUM, address);
+#ifdef RTCONFIG_NOTIFICATION_CENTER
+	snprintf(event, sizeof(event), "{\"IP\":\"%s\"}", address);
+	SEND_NT_EVENT(ADMIN_LOGIN_FAIL_LAN_WEB_EVENT, event);
+#endif
+}
+
+#ifdef RTCONFIG_CAPTCHA
+static int
+httpd_login_captcha_match(char *captcha_text, int fromapp_flag)
+{
+	int matched;
+	char saved_user_agent[sizeof(user_agent)];
+
+	if (fromapp_flag != FROM_DUTUtil)
+		return is_captcha_match(captcha_text);
+
+	strlcpy(saved_user_agent, user_agent, sizeof(saved_user_agent));
+	strlcpy(user_agent, "Mozilla/5.0", sizeof(user_agent));
+	matched = is_captcha_match(captcha_text);
+	strlcpy(user_agent, saved_user_agent, sizeof(user_agent));
+	return matched;
+}
+#endif
+
+static void
+httpd_login_response_headers(webs_t wp, int fromapp_flag, time_t now, int status)
+{
+	char timebuf[100] = {0};
+
+	websWrite(wp, "%s %d %s\r\n", PROTOCOL, status,
+		status == 429 ? "Too Many Requests" : "OK");
+	websWrite(wp, "Server: %s\r\n", SERVER_NAME);
+	if (fromapp_flag != 0) {
+		websWrite(wp, "Cache-Control: no-store\r\n");
+		websWrite(wp, "Pragma: no-cache\r\n");
+		if (fromapp_flag == FROM_DUTUtil) {
+			websWrite(wp, "AiHOMEAPILevel: %d\r\n", EXTEND_AIHOME_API_LEVEL);
+			websWrite(wp, "Httpd_AiHome_Ver: %d\r\n", EXTEND_HTTPD_AIHOME_VER);
+			websWrite(wp, "Model_Name: %s\r\n", get_productid());
+		} else if (fromapp_flag == FROM_ASSIA)
+			websWrite(wp, "ASSIA_API_Level: %d\r\n", EXTEND_ASSIA_API_LEVEL);
+	}
+	(void)strftime(timebuf, sizeof(timebuf), RFC1123FMT, gmtime(&now));
+	websWrite(wp, "Date: %s\r\n", timebuf);
+	if (fromapp_flag == FROM_BROWSER || fromapp_flag == FROM_WebView)
+		websWrite(wp, "Content-Type: %s\r\n", "text/html");
+	else
+		websWrite(wp, "Content-Type: %s\r\n", "application/json;charset=UTF-8");
+}
+
 static int
 login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 		char_t *url, char_t *path, char_t *query)
 {
 	int l = 0, fromapp_flag = 0, lock_status = 0;
 	int authpass_fail = 0, auth_pass = 0;
-	char authinfo[500] = {0}, asus_token[32]={0}, filename[128] = {0}, timebuf[100] = {0}, token_cookie[128] = {0};
-	char *authorization_t = NULL, *authpass = NULL, *temp_ip_str = NULL, *next_page = NULL;
-	struct in_addr temp_ip_addr;
+	char authinfo[500] = {0}, asus_token[32]={0}, filename[128] = {0}, token_cookie[128] = {0};
+	char *authorization_t = NULL, *authpass = NULL, *next_page = NULL, *redirect_file = NULL;
 	time_t now = 0, dt = 0;
+	unsigned int retry_after = 0;
 	now = time( (time_t*) 0 );
 #ifdef RTCONFIG_CAPTCHA
 	int captcha_right = 1;
@@ -19622,13 +21182,23 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 	fromapp_flag = check_user_agent(user_agent);
 
 	next_page = websGetVar(wp, "next_page", "");
+	redirect_file = websGetVar(wp, "cloud_file", "");
+	if (!httpd_login_redirect_page_valid(next_page))
+		next_page = indexpage;
+	if (strcmp(next_page, "cloud_sync.asp") && strcmp(next_page, "cfg_onboarding.cgi"))
+		redirect_file = "";
+	else if (!httpd_login_redirect_value_valid(redirect_file) ||
+		 (!strcmp(next_page, "cfg_onboarding.cgi") && strlen(redirect_file) != 12)) {
+		next_page = indexpage;
+		redirect_file = "";
+	}
 
 	authorization_t = websGetVar(wp, "login_authorization","");
 
-	HTTPD_DBG("authorization_t = %s\n", authorization_t);
+	HTTPD_DBG("login request received; authorization omitted\n");
 
 	/* Decode it. */
-	l = b64_decode( &(authorization_t[0]), (unsigned char*) authinfo, sizeof(authinfo) );
+	l = b64_decode( &(authorization_t[0]), (unsigned char*) authinfo, sizeof(authinfo) - 1 );
 	authinfo[l] = '\0';
 
 	authpass = strchr( authinfo, ':' );
@@ -19639,71 +21209,56 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 
 #ifdef RTCONFIG_CAPTCHA
 	captcha_t = websGetVar(wp, "login_captcha","");
-	l = b64_decode( &(captcha_t[0]), (unsigned char*) captcha_text, sizeof(captcha_text) );
+	l = b64_decode( &(captcha_t[0]), (unsigned char*) captcha_text, sizeof(captcha_text) - 1 );
 	captcha_text[l] = '\0';
 #endif
 
-	lock_status = check_lock_status(&dt);
-
-	if(lock_status == FORCELOCK){
-		send_login_page(fromapp_flag, lock_status, NULL, NULL, 0, NOLOGINTRY);
-		return FORCELOCK;
-	}
-	else if(lock_status == LOGINLOCK){
-		send_login_page(fromapp_flag, lock_status, NULL, NULL, dt, LOGINTRY);
+	lock_status = httpd_login_status(&dt);
+	if(lock_status == LOGINLOCK){
+		send_login_page(fromapp_flag, lock_status, NULL, NULL, dt, NOLOGINTRY);
 		return LOGINLOCK;
 	}
 
-	websWrite(wp,"%s %d %s\r\n", PROTOCOL, 200, "OK" );
-	websWrite(wp,"Server: %s\r\n", SERVER_NAME );
-	if (fromapp_flag != 0){
-		websWrite(wp, "Cache-Control: no-store\r\n");
-		websWrite(wp, "Pragma: no-cache\r\n");
-		if(fromapp_flag == FROM_DUTUtil){
-			websWrite(wp, "AiHOMEAPILevel: %d\r\n", EXTEND_AIHOME_API_LEVEL );
-			websWrite(wp, "Httpd_AiHome_Ver: %d\r\n", EXTEND_HTTPD_AIHOME_VER );
-			websWrite(wp, "Model_Name: %s\r\n", get_productid() );
-		}else if(fromapp_flag == FROM_ASSIA){
-			websWrite(wp, "ASSIA_API_Level: %d\r\n", EXTEND_ASSIA_API_LEVEL );
-		}
-	}
-	(void) strftime( timebuf, sizeof(timebuf), RFC1123FMT, gmtime( &now ) );
-	websWrite(wp,"Date: %s\r\n", timebuf );
-	if (fromapp_flag == FROM_BROWSER || fromapp_flag == FROM_WebView){
-		websWrite(wp,"Content-Type: %s\r\n", "text/html");
-	}else{
-		websWrite(wp,"Content-Type: %s\r\n", "application/json;charset=UTF-8");
-	}
+	if (cur_login_ip_type != 0 && !httpd_login_attempt_admit(&retry_after))
+		goto throttled;
 
 #ifdef RTCONFIG_CAPTCHA
 	if(!nvram_match("captcha_enable", "0")){
-		if( login_fail_num < CAPTCHA_MAX_LOGIN_NUM ||
-			(login_fail_num >= CAPTCHA_MAX_LOGIN_NUM && is_captcha_match(captcha_text)) )
+		if( httpd_login_attempts() < CAPTCHA_MAX_LOGIN_NUM ||
+			(httpd_login_attempts() >= CAPTCHA_MAX_LOGIN_NUM && httpd_login_captcha_match((char *)captcha_text, fromapp_flag)) )
 		{
 			captcha_right = 1;
 		}
 		else{
 			captcha_right = 0;
 			HTTPD_DBG("Wrong captcha!\n");
+			httpd_login_response_headers(wp, fromapp_flag, now, 200);
 			websWrite(wp,"Connection: close\r\n" );
 			websWrite(wp,"\r\n" );
-			login_error_status = WRONGCAPTCHA;
+			login_error_status = httpd_login_captcha_failed();
 			if(fromapp_flag != 0){
-				websWrite(wp, "{\n\"error_status\":\"%d\", \"last_time_lock_warning\":\"%d\"\n}\n", login_error_status, last_time_lock_warning());
+				if (login_error_status == LOGINLOCK)
+					websWrite(wp, "{\n\"error_status\":\"%d\",\"remaining_lock_time\":\"%d\"\n}\n", login_error_status, MAX_LOGIN_BLOCK_TIME);
+				else
+					websWrite(wp, "{\n\"error_status\":\"%d\", \"last_time_lock_warning\":\"%d\"\n}\n", login_error_status, last_time_lock_warning());
 			}else{
 				websWrite(wp,"<HTML><HEAD>\n" );
-				websWrite(wp,"<script>parent.location.href='/Main_Login.asp';</script>\n");
+				websWrite(wp,"<script>parent.location.href='/Main_Login.asp?next_page=%s&cloud_file=%s';</script>\n", next_page, redirect_file);
 				websWrite(wp,"</HEAD></HTML>\n" );
 			}
 			return 0;
 		}
 	}
 #endif
-
 	if(authpass_fail == 0){
 		/* Is this the right user and password? */
 		if(nvram_match("http_username", authinfo) && (compare_passwd_in_shadow(authinfo, authpass) || app_auth(authinfo, authpass)))
 			auth_pass = 1;
+		else {
+			char *admin_user = nvram_safe_get("http_username");
+			if (!compare_passwd_in_shadow(admin_user, authpass))
+				app_auth(admin_user, authpass);
+		}
 		if(!nvram_get_int("p_Setting")){
 			if(strlen(authinfo) > 20)
 				authinfo[20] = '\0';
@@ -19711,8 +21266,25 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 				*(authpass+16) ='\0';
 			if(nvram_match("http_username", authinfo) && compare_passwd_in_shadow(authinfo, authpass))
 				auth_pass = 1;
+			else
+				compare_passwd_in_shadow(nvram_safe_get("http_username"), authpass);
 		}
 	}
+
+	if (!auth_pass) {
+		login_error_status = httpd_login_failed(ACCOUNTFAIL);
+		if (cur_login_ip_type == 0 && !httpd_login_attempt_admit(&retry_after)) {
+throttled:
+			httpd_login_response_headers(wp, fromapp_flag, now, 429);
+			websWrite(wp, "Connection: close\r\n\r\n");
+			if (fromapp_flag != 0)
+				websWrite(wp, "{\n\"error_status\":\"%d\"\n}\n", LOGINRETRY);
+			else
+				websWrite(wp, "<HTML><BODY>Too many login attempts. Please try again later.</BODY></HTML>\n");
+			return 0;
+		}
+	}
+	httpd_login_response_headers(wp, fromapp_flag, now, 200);
 
 	if (!authpass_fail && auth_pass
 #ifdef RTCONFIG_CAPTCHA
@@ -19721,35 +21293,8 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 		)
 	{
 		HTTPD_DBG("authpass!\n");
-#ifdef RTCONFIG_CAPTCHA
-		login_fail_num = 0;
-		HTTPD_DBG("authpass: login_fail_num = %d\n", login_fail_num);
-#endif
-#if 0
-		if(	!strncmp(nvram_safe_get("territory_code"), "AA", 2) ||
-			!strncmp(nvram_safe_get("territory_code"), "SG", 2) ){
-			lock_num = 0;
-			HTTPD_DBG("reset lock_num\n");
-		}
-#else	//SG define new rule
-		if(nvram_get_int("SG_mode") == 1){
-			if(nvram_get_int(HTTPD_LOCK_NUM) != 0){
-				nvram_set_int(HTTPD_LOCK_NUM, 0);
-				HTTPD_DBG("reset %s\n", HTTPD_LOCK_NUM);
-			}
-		}
-#endif
+		httpd_login_reset();
 		if (fromapp_flag == FROM_BROWSER){
-			if(!cur_login_ip_type)
-			{
-				login_try = 0;
-				last_login_timestamp = 0;
-			}
-			else
-			{
-				login_try_wan = 0;
-				last_login_timestamp_wan = 0;
-			}
 			set_referer_host();
 		}
 
@@ -19784,10 +21329,10 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 			else
 #endif
 			{
-				if(strncmp(next_page, "cloud_sync.asp", 14)==0)
-					websWrite(wp, T("<meta http-equiv=\"refresh\" content=\"0; url=%s?flag=%s\">\r\n"), next_page, cloud_file);
+				if(!strcmp(next_page, "cloud_sync.asp"))
+					websWrite(wp, T("<meta http-equiv=\"refresh\" content=\"0; url=%s?flag=%s\">\r\n"), next_page, redirect_file);
 				else if(strcmp(next_page, "cfg_onboarding.cgi")==0){
-					websWrite(wp, T("<meta http-equiv=\"refresh\" content=\"0; url=cfg_onboarding.cgi?flag=AMesh&id=%s\">\r\n"), cloud_file);
+					websWrite(wp, T("<meta http-equiv=\"refresh\" content=\"0; url=cfg_onboarding.cgi?flag=AMesh&id=%s\">\r\n"), redirect_file);
 				}
 				else{
 					if(check_xss_blacklist(next_page, 1) || !useful_redirect_page(next_page))
@@ -19805,69 +21350,9 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 		}
 		return 1;
 	}else{
-#ifdef RTCONFIG_CAPTCHA
-		if(!nvram_match("captcha_enable", "0") && fromapp_flag != FROM_DUTUtil){
-			login_fail_num++;
-		}
-		HTTPD_DBG("authfail: login_fail_num = %d\n", login_fail_num);
-#endif
 		websWrite(wp,"Connection: close\r\n" );
 		websWrite(wp,"\r\n" );
-		if(!cur_login_ip_type)
-		{
-			login_try++;
-			last_login_timestamp = login_timestamp_tmp;
-		}
-		else
-		{
-			login_try_wan++;
-			last_login_timestamp_wan = login_timestamp_tmp_wan;
-		}
-		if((cur_login_ip_type? login_try_wan: login_try) >= DEFAULT_LOGIN_MAX_NUM){
-			lock_flag |= (cur_login_ip_type? LOCK_LOGIN_WAN: LOCK_LOGIN_LAN);
-			temp_ip_addr.s_addr = login_ip_tmp;
-			temp_ip_str = inet_ntoa(temp_ip_addr);
-			logmessage("httpd login lock", "Detect abnormal logins at %d times. The newest one was from %s in login.", (cur_login_ip_type? login_try_wan: login_try), temp_ip_str);
-#ifdef RTCONFIG_NOTIFICATION_CENTER
-			json_object *root = NULL;
-			root = json_object_new_object();
-			if (root == NULL) {
-				_dprintf("[%s(%d)]new json object error", __FUNCTION__, __LINE__);
-				char nt_tmp[MAX_EVENT_INFO_LEN];
-				snprintf(nt_tmp, sizeof(nt_tmp), "{\"IP\":\"%s\"}", temp_ip_str);
-				SEND_NT_EVENT(ADMIN_LOGIN_FAIL_LAN_WEB_EVENT, nt_tmp);
-			} else {
-				json_object_object_add(root, "IP", json_object_new_string(temp_ip_str));
-				SEND_NT_EVENT(ADMIN_LOGIN_FAIL_LAN_WEB_EVENT, json_object_to_json_string(root));
-			}
-			json_object_put(root);
-#endif
-			login_error_status = LOGINLOCK;
-
-#if 0
-			if(	!strncmp(nvram_safe_get("territory_code"), "AA", 2)||
-				!strncmp(nvram_safe_get("territory_code"), "SG", 2)){
-				if(max_lock_time < 900)//MAX: 15 mins
-					max_lock_time = MAX_LOGIN_BLOCK_TIME + (120 * lock_num);
-				lock_num++;
-			}
-#else	//SG define new rule
-			if(nvram_get_int("SG_mode") == 1){
-				if(nvram_get_int(HTTPD_LOCK_NUM) > 0){
-					nvram_set_int("httpd_force_lock", 1);
-					nvram_commit();
-					login_error_status = FORCELOCK;
-				}else
-					nvram_set_int(HTTPD_LOCK_NUM, 1);
-			}
-#endif
-			else
-				max_lock_time = MAX_LOGIN_BLOCK_TIME;
-
-			HTTPD_DBG("max_lock_time = %d\n", max_lock_time);
-		}else{
-			login_error_status = ACCOUNTFAIL;
-		}
+		login_dt = 0;
 #if defined(RTCONFIG_RGBLED) && defined(GTAC2900)
 		send_aura_event("LoginFail");
 #endif
@@ -19879,7 +21364,7 @@ login_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 				websWrite(wp, "{\n\"error_status\":\"%d\", \"last_time_lock_warning\":\"%d\"\n}\n", login_error_status, last_time_lock_warning());
 		}else{
 			websWrite(wp,"<HTML><HEAD>\n" );
-			websWrite(wp,"<script>parent.location.href='/Main_Login.asp';</script>\n");
+			websWrite(wp,"<script>parent.location.href='/Main_Login.asp?next_page=%s&cloud_file=%s';</script>\n", next_page, redirect_file);
 			websWrite(wp,"</HEAD></HTML>\n" );
 		}
 		return 0;
@@ -20309,6 +21794,85 @@ FINISH:
 	websWrite(stream, "{\"statusCode\":\"%d\"}", ret);
 }
 #endif
+
+static void
+do_feedback_mail_safe_cgi(char *url, FILE *stream)
+{
+#ifndef RTCONFIG_FRS_FEEDBACK
+	send_error(403, "Forbidden", NULL, "Feedback is not supported by this build.");
+#else
+	static const struct {
+		const char *name;
+		size_t max_length;
+	} fields[] = {
+		{ "fb_email", 64 },
+		{ "fb_country", 32 },
+		{ "fb_contact_type", 6 },
+		{ "fb_phone", 64 },
+		{ "fb_ptype", 64 },
+		{ "fb_pdesc", 64 },
+		{ "fb_when_occur", 32 },
+		{ "fb_which_band", 32 },
+		{ "fb_unstable_conn", 32 },
+		{ "fb_serviceno", 64 },
+		{ "fb_tech_account", 64 },
+		{ "fb_email_provider", 32 },
+		{ "fb_comment", 2048 },
+		{ "fb_browserInfo", 256 },
+		{ "fb_transid", 16 },
+		{ "fb_attach_syslog", 1 },
+		{ "fb_attach_cfgfile", 1 },
+		{ "fb_attach_modemlog", 1 },
+		{ "fb_attach_wlanlog", 1 },
+		{ "fb_ISP", 64 },
+		{ "fb_Subscribed_Info", 64 },
+		{ "fb_attach_iptables", 1 },
+		{ "fb_availability", 64 }
+	};
+	json_object *root = json_object_new_object();
+	const char *alphanumeric = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+	char *value, *email;
+	size_t field;
+
+	if (!root)
+		return;
+	do_json_decode(root);
+	if (nvram_match("fb_state", "0")) {
+		json_object_put(root);
+		return;
+	}
+	email = safe_get_cgi_json("fb_email", root);
+	if (!*email || !strchr(email, '@') || !strchr(strchr(email, '@'), '.') ||
+	    strspn(email, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._+-") != strlen(email))
+		goto invalid;
+	for (field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+		value = get_cgi_json((char *)fields[field].name, root);
+		if (!value)
+			continue;
+		if (strlen(value) > fields[field].max_length)
+			goto invalid;
+		if (!strncmp(fields[field].name, "fb_attach_", 10) && strcmp(value, "0") && strcmp(value, "1"))
+			goto invalid;
+		if ((!strcmp(fields[field].name, "fb_transid") || !strcmp(fields[field].name, "fb_serviceno")) &&
+		    strspn(value, alphanumeric) != strlen(value))
+			goto invalid;
+	}
+	for (field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+		value = get_cgi_json((char *)fields[field].name, root);
+		if (value)
+			nvram_set(fields[field].name, value);
+	}
+	nvram_set("fb_state", "0");
+	nvram_commit();
+	notify_rc("start_sendfeedback");
+	json_object_put(root);
+	return;
+
+invalid:
+	json_object_put(root);
+	send_error(400, "Bad Request", NULL, "Invalid feedback fields.");
+#endif
+}
 
 static void
 do_enable_remote_control_cgi(char *url, FILE *stream)
@@ -21622,7 +23186,7 @@ do_del_client_data_cgi(char *url, FILE *stream) {
 		void *shared_client_info=(void *) 0;
 		P_CLIENT_DETAIL_INFO_TABLE p_client_info_tab;
 		lock = file_lock("networkmap");
-		shm_client_info_id = shmget((key_t)SHMKEY_LAN, sizeof(CLIENT_DETAIL_INFO_TABLE), 0666|IPC_CREAT);
+		shm_client_info_id = get_client_info_shm((key_t)SHMKEY_LAN);
 		if (shm_client_info_id == -1){
 			fprintf(stderr,"shmget failed 0\n");
 			file_unlock(lock);
@@ -22039,14 +23603,14 @@ do_chpass_cgi(char *url, FILE *stream)
 		restart_httpd = safe_get_cgi_json("restart_httpd", root);
 		defpass_enable = safe_get_cgi_json("defpass_enable", root);
 
-		l = b64_decode( new_username, (unsigned char*) username_str, sizeof(username_str) );
+		l = b64_decode( new_username, (unsigned char*) username_str, sizeof(username_str) - 1 );
 		username_str[l] = '\0';
 
 		if(!strcmp(defpass_enable, "1") && is_def_pwd){
 			if(get_defpass(new_passwd, def_passwd, sizeof(def_passwd)))
 				strlcpy(passwd_str, def_passwd, sizeof(passwd_str));
 		}else{
-			l = b64_decode( new_passwd, (unsigned char*) passwd_str, sizeof(passwd_str) );
+			l = b64_decode( new_passwd, (unsigned char*) passwd_str, sizeof(passwd_str) - 1 );
 			passwd_str[l] = '\0';
 			if(passwd_str[0] != '\0')
 				reset_accpw();
@@ -22262,10 +23826,10 @@ struct mime_handler mime_handlers[] =
 {
 	{ "Main_Login.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 #ifdef RTCONFIG_CAPTCHA
-	{ "captcha.gif", "image/gif", no_cache_IE7, NULL, do_captcha_file, NULL },
+	{ "captcha.gif", "image/gif", no_cache_IE7, NULL, do_captcha_file_memory, NULL },
 #endif
 #ifdef RTCONFIG_WIREGUARD
-	{ "wgs_client.png", "image/png", no_cache_IE7, NULL, do_wgs_client_png, NULL },
+	{ "wgs_client.png", "image/png", no_cache_IE7, NULL, do_wgs_client_png, do_auth },
 	{ "wgs_client.conf", "application/octet-stream", NULL, NULL, do_wgs_client_conf, do_auth },
 #endif
 	{ "Nologin.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
@@ -22288,12 +23852,14 @@ struct mime_handler mime_handlers[] =
 	{ "httpd_check.xml", "text/xml", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "repage.json", "application/json", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "chdom.json", "application/json", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
+	{ "chdom.gif", "image/gif", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 #ifdef RTCONFIG_AMAS
 	{ "chcap.json", "application/json", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
+	{ "chcap.gif", "image/gif", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "cfg_onboarding.cgi", "text/html", no_cache_IE7, do_html_post_and_get, do_cfg_onboarding_cgi, do_auth },
 #endif
 	{ "wlc_status.json", "application/json", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
-	{ "get_webdavInfo.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
+	{ "get_webdavInfo.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
 	{ "appGet_image_path.cgi", "text/html", no_cache_IE7, do_html_post_and_get, do_appGet_image_path_cgi, NULL },
 	{ "login.cgi", "text/html", no_cache_IE7, do_html_post_and_get, do_login_cgi, NULL },
 	{ "update_clients.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
@@ -22305,8 +23871,8 @@ struct mime_handler mime_handlers[] =
 	{ "help_content.js", "text/javascript", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
 	{ "httpd_check.htm", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "manifest.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
-	{ "update_cloudstatus.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
-	{ "update_applist.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
+	{ "update_cloudstatus.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
+	{ "update_applist.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, do_auth },
 	{ "update_appstate.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "WAN_info.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 	{ "detwan.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_detwan_cgi, do_auth },
@@ -22503,7 +24069,7 @@ struct mime_handler mime_handlers[] =
 	{ "cleanlog.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_cleanlog_cgi, do_auth },
 	{ "update_wlanlog.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_update_wlanlog_cgi, do_auth },
 	{ "rog_first_qos.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_rog_first_qos_cgi, do_auth },
-	{ "feedback_mail.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_feedback_mail_cgi, do_auth },
+	{ "feedback_mail.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_feedback_mail_safe_cgi, do_auth },
 	{ "dfb_log.cgi", "application/octet-stream", NULL, do_html_post_and_get, do_dfb_log_file, do_auth },
 	{ "clean_offline_clientlist.cgi", "text/html", no_cache_IE7, do_html_post_and_get, do_clean_offline_clientlist_cgi, do_auth },
 	{ "set_fw_path.cgi", "text/html", no_cache_IE7, do_html_post_and_get, do_set_fw_path_cgi, do_auth },
@@ -22680,13 +24246,35 @@ void substr(char *dest, const char* src, unsigned int start, unsigned int cnt)
 
 //2008.08 magic}
 #ifdef RTCONFIG_USB
+static void aidisk_write_folder_string(webs_t wp, const char *name)
+{
+	const unsigned char *cursor = (const unsigned char *)name;
+
+	websWrite(wp, "\"");
+	while (*cursor) {
+		if (*cursor == 0xe2 && cursor[1] == 0x80 &&
+		    (cursor[2] == 0xa8 || cursor[2] == 0xa9)) {
+			websWrite(wp, "\\u202%u", cursor[2] - 0xa0);
+			cursor += 3;
+			continue;
+		}
+		if (*cursor < 0x20 || *cursor == 0x7f || *cursor == '\\' ||
+		    *cursor == '"' || *cursor == '\'' || *cursor == '<' ||
+		    *cursor == '>' || *cursor == '&')
+			websWrite(wp, "\\u%04x", (unsigned int)*cursor);
+		else
+			websWrite(wp, "%c", *cursor);
+		cursor++;
+	}
+	websWrite(wp, "\"");
+}
+
 int ej_get_AiDisk_status(int eid, webs_t wp, int argc, char **argv){
 	disk_info_t *disks_info, *follow_disk;
 	partition_info_t *follow_partition;
 	int sh_num;
 	char **folder_list = NULL;
 	int first_pool, result, i;
-	char folder_name[1024] = {0};
 
 	websWrite(wp, "function get_cifs_status(){\n");
 	//websWrite(wp, "    return %d;\n", nvram_get_int("samba_running"));
@@ -22761,9 +24349,7 @@ int ej_get_AiDisk_status(int eid, webs_t wp, int argc, char **argv){
 				for (i = 0; i < sh_num; ++i){
 					websWrite(wp, ", ");
 
-					memset(folder_name, 0, sizeof(folder_name));
-					string_to_htmlencode(folder_name, folder_list[i], sizeof(folder_name));
-					websWrite(wp, "\"%s\"", folder_list[i]);
+					aidisk_write_folder_string(wp, folder_list[i]);
 				}
 
 				websWrite(wp, "];\n");
@@ -22784,22 +24370,17 @@ int ej_get_AiDisk_status(int eid, webs_t wp, int argc, char **argv){
 int
 count_sddev_mountpoint()
 {
-	FILE *procpt = NULL;
-	char line[PATH_MAX], devname[32], mpname[32], system_type[10], mount_mode[PATH_MAX];
-	int dummy1, dummy2, count = 0;
+	FILE *procpt;
+	struct mntent *mnt;
+	int count = 0;
 
-	if((procpt = fopen(MOUNT_FILE, "r")) != NULL){
-		while(fgets(line, sizeof(line), procpt)){
-			if(sscanf(line, "%s %s %s %s %d %d", devname, mpname, system_type, mount_mode, &dummy1, &dummy2) != 6)
-				continue;
-
-			if(strstr(devname, "/dev/sd"))
+	if ((procpt = setmntent(MOUNT_FILE, "r")) != NULL) {
+		while ((mnt = getmntent(procpt)) != NULL) {
+			if (strstr(mnt->mnt_fsname, "/dev/sd"))
 				count++;
 		}
+		endmntent(procpt);
 	}
-
-	if(procpt)
-		fclose(procpt);
 
 	return count;
 }
@@ -23235,7 +24816,7 @@ int ej_set_account_permission(int eid, webs_t wp, int argc, char **argv){
 		return -1;
 	}
 
-	if (get_mount_path(pool, mount_path, PATH_MAX) < 0){
+	if (get_mount_path(pool, mount_path, PATH_MAX) != 1){
 		fprintf(stderr, "Can't get the mount_path of %s.\n", pool);
 
 		insert_hook_func(wp, fn, "alert_msg.System1");
@@ -23429,7 +25010,7 @@ int ej_set_group_permission(int eid, webs_t wp, int argc, char **argv){
 		return -1;
 	}
 
-	if (get_mount_path(pool, mount_path, PATH_MAX) < 0){
+	if (get_mount_path(pool, mount_path, PATH_MAX) != 1){
 		fprintf(stderr, "Can't get the mount_path of %s.\n", pool);
 
 		insert_hook_func(wp, fn, "alert_msg.System1");
@@ -23622,11 +25203,33 @@ int ej_initial_folder_var_file(int eid, webs_t wp, int argc, char **argv)
 	return 0;
 }
 
+static void remove_initial_account_files(const char *mount_point)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int mount_fd;
+
+	if (mount_point == NULL || *mount_point == '\0')
+		return;
+
+	dir = opendir(mount_point);
+	if (dir == NULL)
+		return;
+
+	mount_fd = dirfd(dir);
+	if (mount_fd >= 0) {
+		while ((entry = readdir(dir)) != NULL) {
+			if (strncmp(entry->d_name, ".__", 3) == 0)
+				unlinkat(mount_fd, entry->d_name, 0);
+		}
+	}
+
+	closedir(dir);
+}
+
 int ej_initial_account(int eid, webs_t wp, int argc, char **argv){
 	disk_info_t *disks_info, *follow_disk;
 	partition_info_t *follow_partition;
-	char *command;
-	int len;
 	char *fn = "initial_account_error";
 
 	nvram_set("acc_num", "0");
@@ -23642,17 +25245,7 @@ int ej_initial_account(int eid, webs_t wp, int argc, char **argv){
 	for (follow_disk = disks_info; follow_disk != NULL; follow_disk = follow_disk->next)
 		for (follow_partition = follow_disk->partitions; follow_partition != NULL; follow_partition = follow_partition->next)
 			if (follow_partition->mount_point != NULL && strlen(follow_partition->mount_point) > 0){
-				len = strlen("rm -f ")+strlen(follow_partition->mount_point)+strlen("/.__*");
-				command = (char *)malloc(sizeof(char)*(len+1));
-				if (command == NULL){
-					insert_hook_func(wp, fn, "alert_msg.System1");
-					return -1;
-				}
-				snprintf(command, len+1, "rm -f %s/.__*", follow_partition->mount_point);
-				command[len] = 0;
-
-				system(command);
-				free(command);
+				remove_initial_account_files(follow_partition->mount_point);
 
 				initial_folder_list(follow_partition->mount_point);
 				initial_all_var_file(follow_partition->mount_point);
@@ -23906,6 +25499,7 @@ int ej_get_folder_tree(int eid, webs_t wp, int argc, char **argv){
 	disk_info_t *disks_info, *follow_disk;
 	partition_info_t *follow_partition;
 	char folder_name[1024] = {0};
+	char tree_item[PATH_MAX];
 
 	if (strlen(layer_order) <= 0){
 		printf("No input \"layer_order\"!\n");
@@ -23991,7 +25585,8 @@ int ej_get_folder_tree(int eid, webs_t wp, int argc, char **argv){
 			else
 				websWrite(wp, ", ");
 
-			websWrite(wp, "\"%s#%u#%u\"", follow_disk->tag, disk_count, partition_count);
+			snprintf(tree_item, sizeof(tree_item), "%s#%u#%u", follow_disk->tag, disk_count, partition_count);
+			aidisk_write_folder_string(wp, tree_item);
 		}
 
 		if (layer > 0 && disk_count == disk_order)
@@ -24012,6 +25607,7 @@ int ej_get_share_tree(int eid, webs_t wp, int argc, char **argv){
 	disk_info_t *disks_info, *follow_disk;
 	partition_info_t *follow_partition;
 	char folder_name[1024] = {0};
+	char tree_item[PATH_MAX];
 
 	if (strlen(layer_order) <= 0){
 		printf("No input \"layer_order\"!\n");
@@ -24097,7 +25693,8 @@ int ej_get_share_tree(int eid, webs_t wp, int argc, char **argv){
 			else
 				websWrite(wp, ", ");
 
-			websWrite(wp, "\"%s#%u#%u\"", follow_disk->tag, disk_count, partition_count);
+			snprintf(tree_item, sizeof(tree_item), "%s#%u#%u", follow_disk->tag, disk_count, partition_count);
+			aidisk_write_folder_string(wp, tree_item);
 		}
 
 		if (layer > 0 && disk_count == disk_order)
@@ -24256,7 +25853,7 @@ int ej_modify_sharedfolder(int eid, webs_t wp, int argc, char **argv){
 		insert_hook_func(wp, fn, "alert_msg.Input17");
 		return -1;
 	}
-	if (get_mount_path(pool, mount_path, PATH_MAX) < 0){
+	if (get_mount_path(pool, mount_path, PATH_MAX) != 1){
 		insert_hook_func(wp, fn, "alert_msg.System1");
 		return -1;
 	}
@@ -24291,7 +25888,7 @@ int ej_delete_sharedfolder(int eid, webs_t wp, int argc, char **argv){
 		return -1;
 	}
 
-	if (get_mount_path(pool, mount_path, PATH_MAX) < 0){
+	if (get_mount_path(pool, mount_path, PATH_MAX) != 1){
 		insert_hook_func(wp, fn, "alert_msg.System1");
 		return -1;
 	}
@@ -24326,7 +25923,7 @@ int ej_create_sharedfolder(int eid, webs_t wp, int argc, char **argv){
 		return -1;
 	}
 
-	if (get_mount_path(pool, mount_path, PATH_MAX) < 0){
+	if (get_mount_path(pool, mount_path, PATH_MAX) != 1){
 		fprintf(stderr, "Can't get the mount_path of %s.\n", pool);
 
 		insert_hook_func(wp, fn, "alert_msg.System1");
@@ -24631,7 +26228,7 @@ int ej_apps_fsck_log(int eid, webs_t wp, int argc, char **argv)
 		for(partition_info = disk_info->partitions; partition_info != NULL; partition_info = partition_info->next){
 			memset(file_name, 0, 32);
 			snprintf(file_name, sizeof(file_name), "/tmp/fsck_ret/%s.log", partition_info->device);
-			ret = dump_file(wp, file_name);
+			ret = dump_file_filter_mode(wp, file_name, NULL, 1);
 
 			if(ret)
 				websWrite(wp, "\n\n");
@@ -24669,8 +26266,10 @@ int ej_get_disk_format_log(int eid, webs_t wp, int argc, char **argv)
 		for(partition_info = disk_info->partitions; partition_info != NULL; partition_info = partition_info->next){
 			memset(file_name, 0, 32);
 			snprintf(file_name, sizeof(file_name), "/tmp/disk_format/%s.log", partition_info->device);
+			ret = 0;
+			/* mkfs output can carry the volume label: escape it for the XML reply. */
 			if(check_if_file_exist(file_name)) {
-				ret = dump_file(wp, file_name);
+				ret = dump_file_filter_mode(wp, file_name, NULL, 1);
 			}
 
 			if(ret)
@@ -24687,6 +26286,7 @@ int ej_get_disk_format_log(int eid, webs_t wp, int argc, char **argv)
 // apps_info: ["Name", "Version", "New Version", "Installed", "Enabled", "Source", "URL", "Description", "Depends", "Optional Utility", "New Optional Utility", "Help Path", "New File name"].
 int ej_apps_info(int eid, webs_t wp, int argc, char **argv)
 {
+#if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED) || defined(RTCONFIG_APP_FILEFLEX)
 	apps_info_t *follow_apps_info, *apps_info_list;
 	char *name;
 
@@ -24722,7 +26322,9 @@ int ej_apps_info(int eid, webs_t wp, int argc, char **argv)
 	}
 	websWrite(wp, "]");
 	free_apps_list(&apps_info_list);
-
+#else
+	websWrite(wp, "[]");
+#endif
 	return 0;
 }
 
@@ -24862,8 +26464,6 @@ int ej_cloud_status(int eid, webs_t wp, int argc, char **argv){
 	char line[PATH_MAX], buf[PATH_MAX];
 	int line_num;
 	char status[17], mounted_path[PATH_MAX], target_obj[PATH_MAX], error_msg[PATH_MAX];
-
-	websWrite(wp, "cloud_sync=\"%s\";\n", nvram_safe_get("cloud_sync"));
 
 	if(fp == NULL){
 		websWrite(wp, "cloud_status=\"ERROR\";\n");
@@ -28374,6 +29974,177 @@ struct ipsec_conn_token_table{
 	ipsec_conn_token_t *next;
 };
 
+static int ipsec_status_copy_span(char *dest, size_t dest_size, const char *start, const char *end)
+{
+	size_t len;
+
+	if(dest_size == 0 || start == NULL || end == NULL || end < start)
+		return 0;
+
+	len = end - start;
+	if(len >= dest_size)
+		len = dest_size - 1;
+	memcpy(dest, start, len);
+	dest[len] = '\0';
+	return 1;
+}
+
+static int ipsec_status_get_state(const char *line)
+{
+	const char *state;
+	const char *separator;
+	size_t length;
+
+	if(line == NULL || (separator = strchr(line, ']')) == NULL || separator[1] != ':')
+		return 0;
+	state = separator + 2;
+	while(*state == ' ' || *state == '\t')
+		state++;
+	length = strcspn(state, " \t\r\n");
+	if(length == sizeof("ESTABLISHED") - 1 &&
+	   strncmp(state, "ESTABLISHED", length) == 0)
+		return 1;
+	if(length == sizeof("CONNECTING") - 1 &&
+	   strncmp(state, "CONNECTING", length) == 0)
+		return 2;
+	return 0;
+}
+
+static int ipsec_status_write_js_string(webs_t wp, const char *value)
+{
+	const unsigned char *cursor = (const unsigned char *)value;
+	const unsigned char *start = cursor;
+	int ret = 0;
+
+	while(*cursor) {
+		const char *escaped = NULL;
+		size_t skip = 1;
+
+		if(*cursor == '"')
+			escaped = "\\u0022";
+		else if(*cursor == '\'')
+			escaped = "\\u0027";
+		else if(*cursor == '&')
+			escaped = "\\u0026";
+		else if(*cursor == '<')
+			escaped = "\\u003c";
+		else if(*cursor == '>')
+			escaped = "\\u003e";
+		else if(*cursor == '\\')
+			escaped = "\\u005c";
+		else if(*cursor < 0x20) {
+			static const char hex[] = "0123456789abcdef";
+			char control[7] = "\\u0000";
+
+			control[4] = hex[*cursor >> 4];
+			control[5] = hex[*cursor & 0x0f];
+			if(cursor > start)
+				ret += websWrite(wp, "%.*s", (int)(cursor - start), start);
+			ret += websWrite(wp, "%s", control);
+			cursor++;
+			start = cursor;
+			continue;
+		}
+		else if(cursor[0] == 0xe2 && cursor[1] == 0x80 &&
+			(cursor[2] == 0xa8 || cursor[2] == 0xa9)) {
+			escaped = cursor[2] == 0xa8 ? "\\u2028" : "\\u2029";
+			skip = 3;
+		}
+
+		if(escaped != NULL) {
+			if(cursor > start)
+				ret += websWrite(wp, "%.*s", (int)(cursor - start), start);
+			ret += websWrite(wp, "%s", escaped);
+			cursor += skip;
+			start = cursor;
+		}
+		else
+			cursor++;
+	}
+	if(cursor > start)
+		ret += websWrite(wp, "%.*s", (int)(cursor - start), start);
+	return ret;
+}
+
+static int ipsec_status_parse_peer(const char *line, char *ipaddr, size_t ipaddr_size,
+				   char *identity, size_t identity_size)
+{
+	const char *open[3], *close[3], *cursor, *status_comma, *address;
+	int i;
+
+	if(line == NULL || ipaddr == NULL || identity == NULL)
+		return 0;
+	while(*line == ' ' || *line == '\t')
+		line++;
+	if(strncmp(line, "Remote XAuth identity:", sizeof("Remote XAuth identity:") - 1) == 0 ||
+	   strncmp(line, "Remote EAP identity:", sizeof("Remote EAP identity:") - 1) == 0)
+		return 0;
+	cursor = line;
+
+	for(i = 0; i < 3; i++) {
+		open[i] = strchr(cursor, '[');
+		if(open[i] == NULL || (close[i] = strchr(open[i] + 1, ']')) == NULL)
+			return 0;
+		cursor = close[i] + 1;
+	}
+	if(strchr(cursor, '[') != NULL || strchr(cursor, ']') != NULL)
+		return 0;
+
+	status_comma = strchr(close[0] + 1, ',');
+	if(status_comma == NULL || status_comma > open[1] ||
+	   memchr(open[1] + 1, ',', close[1] - open[1] - 1) != NULL ||
+	   memchr(open[2] + 1, ',', close[2] - open[2] - 1) != NULL)
+		return 0;
+
+	if(strncmp(close[1] + 1, "...", 3) != 0 ||
+	   open[2] <= close[1] + 4)
+		return 0;
+	address = close[1] + 4;
+	if(memchr(address, ',', open[2] - address) != NULL)
+		return 0;
+
+	return ipsec_status_copy_span(ipaddr, ipaddr_size, address, open[2]) &&
+	       ipsec_status_copy_span(identity, identity_size, open[2] + 1, close[2]);
+}
+
+static int ipsec_status_read_line(FILE *stream, char *line, size_t capacity)
+{
+	size_t len;
+	int ch;
+
+	if(stream == NULL || line == NULL || capacity < 2)
+		return -1;
+	if(fgets(line, capacity, stream) == NULL) {
+		line[0] = '\0';
+		return 0;
+	}
+	len = strlen(line);
+	if(len > 0 && line[len - 1] == '\n')
+		return 1;
+
+	while((ch = fgetc(stream)) != EOF && ch != '\n')
+		;
+	line[0] = '\0';
+	return -1;
+}
+
+static void ipsec_status_copy_value(char *dest, size_t dest_size, const char *line, const char *label)
+{
+	const char *value, *end;
+
+	if(dest_size == 0)
+		return;
+	dest[0] = '\0';
+	value = strstr(line, label);
+	if(value == NULL)
+		return;
+	value += strlen(label);
+	while(*value == ' ' || *value == '\t')
+		value++;
+	end = value + strcspn(value, "\r\n");
+	ipsec_status_copy_span(dest, dest_size, value, end);
+}
+
 static int find_acc_in_IG_list(char *account, char *dev_name, int dev_name_len)
 {
 	char word[1024]={0}, *word_next=NULL;
@@ -28398,11 +30169,10 @@ static int find_acc_in_IG_list(char *account, char *dev_name, int dev_name_len)
 static int
 get_ipsec_conn_info(struct json_object *ipsec_conn_obj)
 {
-	int ret = 0, len = 0, change_to_new_profile = 0;
+	int ret = 0, len = 0, change_to_new_profile = 0, line_result, connection_state;
 	char line[512] = {0};
-	char *tmp_ip_start = NULL, *tmp_name = NULL, *tmp_ip_end = NULL, *tmp_xauth = NULL,*tmp_period_s = NULL,*tmp_period_e = NULL,*tmp_reauth = NULL;
-	char *tmp_eap_start = NULL, *tmp_eap_end = NULL;
-	char dest_name[32] = {0},dest_ip[32] = {0},dest_xauth[33] = {0},dest_period[32] = {0},dest_reauth[32] = {0}, dev_name[33] = {0};
+	char *tmp_name = NULL, *tmp_period_s = NULL, *tmp_period_e = NULL;
+	char dest_name[32] = {0}, peer_identity[33] = {0}, dev_name[33] = {0};
 	char profile_name[PROFILE_NAME_LENTH] = {0}, ipaddr[16] = {0}, conn_status[8] = {0}, conn_period[16] = {0}, xauth_account[33] = {0}, eap_account[33] = {0}, psk_reauth_time[16] = {0};
 	char cmd[64] = {0};
 	char acc_group[8] = {0}, ig_account[33] = {0}, compare_account[33] = {0};
@@ -28419,15 +30189,19 @@ get_ipsec_conn_info(struct json_object *ipsec_conn_obj)
 		{
 			if(change_to_new_profile != 1)
 			{
-				if(!fgets(line, sizeof(line), p_fp))
+				line_result = ipsec_status_read_line(p_fp, line, sizeof(line));
+				if(line_result == 0)
 					break;
+				if(line_result < 0)
+					continue;
 			}
 			else
 			{
 				change_to_new_profile=0;
 			}
 
-			if(strstr(line,"ESTABLISHED") != NULL || strstr(line,"CONNECTING") != NULL)
+			connection_state = ipsec_status_get_state(line);
+			if(connection_state != 0)
 			{
 				memset(profile_name, 0, sizeof(profile_name));
 				memset(ipaddr, 0, sizeof(ipaddr));
@@ -28436,88 +30210,64 @@ get_ipsec_conn_info(struct json_object *ipsec_conn_obj)
 				memset(xauth_account, 0, sizeof(xauth_account));
 				memset(eap_account, 0, sizeof(eap_account));
 				memset(psk_reauth_time, 0, sizeof(psk_reauth_time));
+				memset(peer_identity, 0, sizeof(peer_identity));
 
-				tmp_name = index(line,'[');
-				len = strlen(line)-strlen(tmp_name);
-				strncpy(dest_name,line,len);
+				tmp_name = strchr(line, '[');
+				if(tmp_name == NULL)
+					continue;
+				len = tmp_name - line;
+				if(len == 0 || len >= sizeof(dest_name))
+					continue;
+				memcpy(dest_name, line, len);
 				dest_name[len] = '\0';
-				while(strchr(dest_name,' ')!=NULL)
-					strlcpy(dest_name,dest_name+1, sizeof(dest_name));
+				while(dest_name[0] == ' ')
+					memmove(dest_name, dest_name + 1, strlen(dest_name));
 				strlcpy(profile_name, dest_name, sizeof(profile_name));
+				if(!ipsec_status_parse_peer(line, ipaddr, sizeof(ipaddr), peer_identity, sizeof(peer_identity)))
+					continue;
 
-				if(strstr(line,"ESTABLISHED") != NULL) {
+				if(connection_state == 1) {
 					strlcpy(conn_status, "3", sizeof(conn_status)); /* phase 1 established */
-					
-					/* ipaddr */
-					tmp_ip_start = index(line,',');
-					tmp_ip_start = index(tmp_ip_start,']');
-					tmp_ip_end = rindex(line,'[');
-					len = strlen(tmp_ip_start) - strlen(tmp_ip_end);
-					strncpy(dest_ip,tmp_ip_start,len);
-					dest_ip[len] = '\0';
-					strlcpy(dest_ip,dest_ip+4, sizeof(dest_ip));
-					strlcpy(ipaddr,dest_ip, sizeof(ipaddr));
-					
-					/* connected period */	
-					tmp_period_s = index(line,'D')+2;
-					tmp_period_e = index(line,',')-4;
-					len = strlen(tmp_period_s)-strlen(tmp_period_e);
-					strncpy(dest_period,tmp_period_s,len);
-					dest_period[len] = '\0';
-					strlcpy(conn_period,dest_period, sizeof(conn_period));
+					/* connected period */
+					tmp_period_s = strchr(line, 'D');
+					tmp_period_e = strchr(line, ',');
+					if(tmp_period_s != NULL && tmp_period_e != NULL && tmp_period_e - line >= 4) {
+						tmp_period_s += 2;
+						tmp_period_e -= 4;
+						ipsec_status_copy_span(conn_period, sizeof(conn_period), tmp_period_s, tmp_period_e);
+					}
 
 					/* eap users of IKEv2 in the first line */
 					if(strlen(eap_account) == 0)
-					{
-						tmp_eap_start = rindex(line,'[') + 1;
-						tmp_eap_end = rindex(line,']');
-						len = tmp_eap_end - tmp_eap_start;
-						if(len >= sizeof(dest_xauth))
-						{
-							len = sizeof(dest_xauth) - 1;
-						}
-						strncpy(dest_xauth, tmp_eap_start, len);
-						dest_xauth[len] = '\0';
-						strlcpy(eap_account, dest_xauth, sizeof(eap_account));
-					}
+						strlcpy(eap_account, peer_identity, sizeof(eap_account));
 
 					/* xauth users */
-					fgets(line, sizeof(line), p_fp);
-					if(strstr(line,"Remote XAuth identity:") != NULL){
-						tmp_xauth = rindex(line,' ') + 1;
-						len = strlen(tmp_xauth);
-						strncpy(dest_xauth,tmp_xauth,len);
-						dest_xauth[len-1] = '\0';
-						strlcpy(xauth_account,dest_xauth, sizeof(xauth_account));
-						fgets(line, sizeof(line), p_fp);
+					line_result = ipsec_status_read_line(p_fp, line, sizeof(line));
+					if(line_result > 0 && strstr(line,"Remote XAuth identity:") != NULL){
+						ipsec_status_copy_value(xauth_account, sizeof(xauth_account), line, "Remote XAuth identity:");
+						line_result = ipsec_status_read_line(p_fp, line, sizeof(line));
 					}
 					else{
 						strlcpy(xauth_account, "", sizeof(xauth_account));
 					}
 
 					/* eap users of IKEv2 in the second line */
-					if(strstr(line,"Remote EAP identity:") != NULL){
-						tmp_xauth = rindex(line,' ') + 1;
-						len = strlen(tmp_xauth);
-						strncpy(dest_xauth,tmp_xauth,len);
-						dest_xauth[len-1] = '\0';
-						strlcpy(eap_account,dest_xauth, sizeof(eap_account));
-						fgets(line, sizeof(line), p_fp);
+					if(line_result > 0 && strstr(line,"Remote EAP identity:") != NULL){
+						ipsec_status_copy_value(eap_account, sizeof(eap_account), line, "Remote EAP identity:");
+						line_result = ipsec_status_read_line(p_fp, line, sizeof(line));
 					}
 
 					/* reauthentication times */
-					if(strstr(line,"reauthentication") != NULL){
-						tmp_reauth = strstr(line,"reauthentication in")+20;
-						len = strlen(tmp_reauth);
-						strncpy(dest_reauth,tmp_reauth,len);
-						dest_reauth[len-1] = '\0';
-						strlcpy(psk_reauth_time,dest_reauth, sizeof(psk_reauth_time));
+					if(line_result > 0 && strstr(line,"reauthentication") != NULL){
+						ipsec_status_copy_value(psk_reauth_time, sizeof(psk_reauth_time), line, "reauthentication in");
 					}
 					else{
 						strlcpy(psk_reauth_time,"", sizeof(psk_reauth_time));
 					}
 					
-					while (fgets(line, sizeof(line), p_fp)) {		
+					while ((line_result = ipsec_status_read_line(p_fp, line, sizeof(line))) != 0) {
+						if(line_result < 0)
+							continue;
 						if(strstr(line, profile_name) == NULL){
 							change_to_new_profile=1;
 							break;
@@ -28532,22 +30282,15 @@ get_ipsec_conn_info(struct json_object *ipsec_conn_obj)
 				else //if(strstr(line,"CONNECTING") != NULL)
 				{
 					strlcpy(conn_status, "2", sizeof(conn_status));
-					/* ipaddr */
-					tmp_ip_start = index(line,',');
-					tmp_ip_start = index(tmp_ip_start,']');
-					tmp_ip_end = rindex(line,'[');
-					len = strlen(tmp_ip_start) - strlen(tmp_ip_end);
-					strncpy(dest_ip,tmp_ip_start,len);
-					dest_ip[len] = '\0';
-					strlcpy(dest_ip,dest_ip+4, sizeof(dest_ip));
-					strlcpy(ipaddr,dest_ip, sizeof(ipaddr));
 
 					conn_period[0] = '\0';
-					xauth_account[0] = '0';
+					xauth_account[0] = '\0';
 					eap_account[0] = '\0';
 					psk_reauth_time[0] = '\0';				
 
-					while (fgets(line, sizeof(line), p_fp)) {
+					while ((line_result = ipsec_status_read_line(p_fp, line, sizeof(line))) != 0) {
+						if(line_result < 0)
+							continue;
 						if(!(strstr(line,profile_name) != NULL)){
 							change_to_new_profile=1;
 							break;
@@ -28631,7 +30374,8 @@ ej_get_ipsec_conn(int eid, webs_t wp, int argc, char_t **argv)
 					strlcat(ipsec_info_buf, json_object_get_string(client_info_val), sizeof(ipsec_info_buf));
 				}
 			}
-			ret += websWrite(wp, "%s\"]", ipsec_info_buf);
+			ret += ipsec_status_write_js_string(wp, ipsec_info_buf);
+			ret += websWrite(wp, "\"]");
 		}
 	}
 	ret += websWrite(wp, "]");
@@ -28733,6 +30477,29 @@ ej_chdom(int eid, webs_t wp, int argc, char **argv)
 	return 0;
 }
 
+static int
+write_probe_gif(webs_t wp)
+{
+	static const unsigned char gif[] = {
+		0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04,
+		0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01,
+		0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b
+	};
+	return websWriteData(wp, gif, sizeof(gif));
+}
+
+static int
+ej_chdom_probe(int eid, webs_t wp, int argc, char **argv)
+{
+	char str[32];
+	memset(str, 0, sizeof(str));
+	ipisdomain(websGetVar(wp, "hostname", ""), str);
+	if (str[0] != '\0')
+		write_probe_gif(wp);
+	return 0;
+}
+
 #ifdef RTCONFIG_AMAS
 static int
 ej_chcap(int eid, webs_t wp, int argc, char **argv)
@@ -28744,6 +30511,17 @@ ej_chcap(int eid, webs_t wp, int argc, char **argv)
 
 	websWrite(wp, "%s", str);
 
+	return 0;
+}
+
+static int
+ej_chcap_probe(int eid, webs_t wp, int argc, char **argv)
+{
+	char str[32];
+	memset(str, 0, sizeof(str));
+	iscap(str);
+	if (str[0] != '\0')
+		write_probe_gif(wp);
 	return 0;
 }
 
@@ -30975,27 +32753,42 @@ static int
 ej_login_error_info(int eid, webs_t wp, int argc, char **argv)
 {
 	struct json_object *item = json_object_new_object();
+	char *page = websGetVar(wp, "next_page", "");
+	char *redirect_file = websGetVar(wp, "cloud_file", "");
+	int error_status = httpd_login_status(&login_dt);
+	if (!error_status && login_error_status != ACCOUNTFAIL && login_error_status != LOGINLOCK
+#ifdef RTCONFIG_CAPTCHA
+	    && login_error_status != WRONGCAPTCHA
+#endif
+	   )
+		error_status = login_error_status;
 
 	/* lock time */
-	json_object_object_add(item,"lock_time", json_object_new_int(max_lock_time - login_dt));
+	json_object_object_add(item,"lock_time", json_object_new_int(error_status == LOGINLOCK ? MAX_LOGIN_BLOCK_TIME - login_dt : 0));
 
 	/* error status */
-	json_object_object_add(item,"error_status", json_object_new_int(login_error_status));
+	json_object_object_add(item,"error_status", json_object_new_int(error_status));
 
 	/* last time lock warning */
 	json_object_object_add(item,"last_time_lock_warning", json_object_new_int(last_time_lock_warning()));
 
 #ifdef RTCONFIG_CAPTCHA
 	/* number of login fail */
-	json_object_object_add(item,"error_num", json_object_new_int(login_fail_num));
+	json_object_object_add(item,"error_num", json_object_new_int(httpd_login_attempts()));
 #endif
 
-	/* url */
-	if(check_xss_blacklist(current_page_name, 1)){
-		json_object_object_add(item,"page", json_object_new_string(indexpage));
-	}else{
-		json_object_object_add(item,"page", json_object_new_string(current_page_name));
+	/* Keep redirect state on this login-page request, not in process globals. */
+	if (!httpd_login_redirect_page_valid(page))
+		page = indexpage;
+	if (strcmp(page, "cloud_sync.asp") && strcmp(page, "cfg_onboarding.cgi"))
+		redirect_file = "";
+	else if (!httpd_login_redirect_value_valid(redirect_file) ||
+		 (!strcmp(page, "cfg_onboarding.cgi") && strlen(redirect_file) != 12)) {
+		page = indexpage;
+		redirect_file = "";
 	}
+	json_object_object_add(item,"page", json_object_new_string(page));
+	json_object_object_add(item,"cloud_file", json_object_new_string(redirect_file));
 	websWrite(wp, "%s", json_object_to_json_string(item));
 	json_object_put(item);
 	login_error_status = 0;	//reset error status
@@ -32891,6 +34684,7 @@ static int ej_dnsfilter_modes_list(int eid, webs_t wp, int argc, char_t **argv)
 
 struct ej_handler ej_handlers[] = {
 	{ "nvram_get", ej_nvram_get},
+	{ "nvram_get_js", ej_nvram_get_js},
 	{ "nvram_default_get", ej_nvram_default_get},
 	{ "nvram_match", ej_nvram_match},
 	{ "nvram_double_match", ej_nvram_double_match},
@@ -32909,6 +34703,7 @@ struct ej_handler ej_handlers[] = {
 	{ "uptime", ej_uptime},
 	{ "sysuptime", ej_sysuptime},
 	{ "nvram_dump", ej_dump},
+	{ "nvram_dump_html", ej_dump_html},
 	//{ "load_script", ej_load},
 	{ "dhcpLeaseInfo", ej_dhcpLeaseInfo},
 	{ "dhcpLeaseMacList", ej_dhcpLeaseMacList},
@@ -33239,6 +35034,7 @@ struct ej_handler ej_handlers[] = {
 	{ "radio_status", ej_radio_status},
 	{ "asus_sysinfo", ej_sysinfo},
 #ifdef RTCONFIG_OPENVPN
+	{ "httpd_csrf_token", ej_httpd_csrf_token},
 	{ "vpn_server_get_parameter", ej_vpn_server_get_parameter},
 	{ "vpn_client_get_parameter", ej_vpn_client_get_parameter},
 	{ "vpn_crt_server", ej_vpn_crt_server},
@@ -33314,8 +35110,10 @@ struct ej_handler ej_handlers[] = {
 	{ "get_support_region_list", ej_get_support_region_list},
 	{ "get_next_lanip", ej_get_next_lanip},
 	{ "chdom", ej_chdom},
+	{ "chdom_probe", ej_chdom_probe},
 #ifdef RTCONFIG_AMAS
 	{ "chcap", ej_chcap},
+	{ "chcap_probe", ej_chcap_probe},
 #ifdef RTCONFIG_ADV_RAST
 	{ "act_chksta", ej_chksta},
 	{ "show_info_between_nodes", ej_show_info_between_nodes},
@@ -33760,14 +35558,21 @@ void write_encoded_crt(char *name, char *value){
 
 #if (defined(RTCONFIG_JFFS2) || defined(RTCONFIG_BRCM_NAND_JFFS2)) || defined(RTCONFIG_UBIFS)
 
-#define JFFS_BACKUP_FILE "/tmp/backup_jffs.tar"
+static struct httpd_restore_spool jffs_spool;
 
 static void
 do_jffs_file(char *url, FILE *stream)
 {
-        system("tar cf /tmp/backup_jffs.tar -C /jffs .");
-        do_file(JFFS_BACKUP_FILE, stream);
-        unlink(JFFS_BACKUP_FILE);
+	struct httpd_restore_spool backup = { { 0 } };
+
+	if (!httpd_spool_create(&backup))
+		return;
+	if (eval("tar", "cf", backup.path, "-C", "/jffs", ".") == 0) {
+		backup.complete = 1;
+		if (httpd_spool_valid(&backup))
+			do_file(backup.path, stream);
+	}
+	httpd_spool_clear(&backup);
 }
 
 static void
@@ -33782,13 +35587,17 @@ do_jffsupload_cgi(char *url, FILE *stream)
 #endif
 	ret = fcntl(fileno(stream), F_GETOWN, 0);
 
-	if (ret == 0)
+	if (ret == 0 && httpd_spool_valid(&jffs_spool))
 	{
-		if (f_size(JFFS_BACKUP_FILE) > 10) {
+		if (f_size(jffs_spool.path) > 10) {
 			logmessage("httpd", "Restoring JFFS backup...");
 			system("rm -rf /jffs/*"); /* */
-			system("/bin/tar -xf /tmp/backup_jffs.tar -C /jffs");
-			unlink(JFFS_BACKUP_FILE);
+			if (eval("/bin/tar", "-xf", jffs_spool.path, "-C", "/jffs") != 0) {
+				logmessage("httpd", "JFFS restore failed");
+				websApply(stream, "UploadError.asp");
+				httpd_spool_clear(&jffs_spool);
+				return;
+			}
 			logmessage("httpd", "JFFS restore completed");
 			websApply(stream, "UploadingJFFS.asp");
 #ifdef RTCONFIG_HTTPS
@@ -33799,14 +35608,13 @@ do_jffsupload_cgi(char *url, FILE *stream)
 				shutdown(fileno(stream), SHUT_RDWR);
 		} else {
 			logmessage("httpd", "Error while restoring JFFS backup - no change made");
-			unlink(JFFS_BACKUP_FILE);
 		}
 	}
 	else
 	{
 		websApply(stream, "UploadError.asp");
-		unlink(JFFS_BACKUP_FILE);
 	}
+	httpd_spool_clear(&jffs_spool);
 }
 
 static void
@@ -33815,6 +35623,14 @@ do_jffsupload_post(char *url, FILE *stream, int len, char *boundary)
 	FILE *fifo = NULL;
 	int count, ret = EINVAL, ch;
 	long filelen = 0;
+	char trailer[256], received[256];
+	size_t trailer_len;
+
+	httpd_spool_clear(&jffs_spool);
+	if (!boundary || !*boundary || strlen(boundary) > sizeof(trailer) - 9)
+		goto err;
+	snprintf(trailer, sizeof(trailer), "\r\n--%s--\r\n", boundary);
+	trailer_len = strlen(trailer);
 
 	/* Look for our part */
 	while (len > 0) {
@@ -33841,7 +35657,7 @@ do_jffsupload_post(char *url, FILE *stream, int len, char *boundary)
 		}
 	}
 
-	if (!(fifo = fopen(JFFS_BACKUP_FILE, "w")))
+	if (!(fifo = httpd_spool_create(&jffs_spool)))
 		goto err;
 
 	while (len > 0) {
@@ -33851,20 +35667,25 @@ do_jffsupload_post(char *url, FILE *stream, int len, char *boundary)
 
 		len -= count;
 		filelen += count;
-		fwrite(post_buf, 1, count, fifo);
+		if (fwrite(post_buf, 1, count, fifo) != count)
+			goto err;
 	}
 
+	if (filelen <= trailer_len || ferror(fifo) || fflush(fifo) != 0 ||
+	    fseek(fifo, -((long)trailer_len), SEEK_END) != 0 ||
+	    fread(received, 1, trailer_len, fifo) != trailer_len ||
+	    memcmp(received, trailer, trailer_len) != 0 ||
+	    ftruncate(fileno(fifo), filelen - trailer_len) != 0)
+		goto err;
+	jffs_spool.complete = 1;
+	if (!httpd_spool_valid(&jffs_spool))
+		goto err;
 	ret = 0;
-	fclose(fifo);
 	fifo = NULL;
 
-	/* Strip boundary from file */
-	if (boundary)
-		truncate(JFFS_BACKUP_FILE, filelen - strlen(boundary) - 8);
-
 err:
-	if (fifo)
-		fclose(fifo);
+	if (ret != 0)
+		httpd_spool_clear(&jffs_spool);
 
 	/* Slurp anything remaining in the request */
 	while (len-- > 0)
@@ -33885,86 +35706,4 @@ int last_time_lock_warning(void)
 			return 0;
 	}
 	return 0;
-}
-
-/* --- Bridging helpers ported from ion hardened web.c, 2026-12-04 --- */
-static int valid_dhcp_lease_hwaddr(const char *value)
-{
-	const unsigned char *p = (const unsigned char *)value;
-	size_t bytes = 0;
-
-	if (!value || !*value)
-		return 0;
-	if (isxdigit(p[0]) && isxdigit(p[1]) && p[2] == '-')
-		p += 3;
-
-	while (*p) {
-		if (!p[0] || !p[1] || !isxdigit(p[0]) || !isxdigit(p[1]))
-			return 0;
-		p += 2;
-		bytes++;
-		if (!*p)
-			break;
-		if (*p++ != ':' || !*p)
-			return 0;
-	}
-	return bytes > 0 && bytes <= 16;
-}
-
-static int valid_dhcp_lease_hostname(const char *value)
-{
-	const unsigned char *p = (const unsigned char *)value;
-	size_t len, label_len = 0;
-	int first_label = 1;
-
-	if (!value || !*value)
-		return 0;
-	if (strcmp(value, "*") == 0)
-		return 1;
-	len = strlen(value);
-	if (len > 253)
-		return 0;
-	for (; *p; p++) {
-		if (*p == '.') {
-			if (label_len == 0)
-				return 0;
-			label_len = 0;
-			first_label = 0;
-		} else if ((*p >= 'A' && *p <= 'Z') ||
-			   (*p >= 'a' && *p <= 'z') ||
-			   (*p >= '0' && *p <= '9') ||
-			   *p == '-' || *p == '_') {
-			if (first_label && label_len == 0 && (*p == '-' || *p == '_'))
-				return 0;
-			if (++label_len > 63)
-				return 0;
-		} else
-			return 0;
-	}
-	return label_len != 0 || value[len - 1] == '.';
-}
-
-int valid_dhcp_lease_fields(const char *hwaddr, const char *hostname)
-{
-	return valid_dhcp_lease_hwaddr(hwaddr) &&
-	       valid_dhcp_lease_hostname(hostname);
-}
-
-/* No IPsec upload path exists in this build, so uploads stay blocked. */
-static int ipsec_upload_complete = 0;
-int httpd_ipsec_upload_ok(void)
-{
-	return ipsec_upload_complete;
-}
-
-void httpd_login_notify(const char *address)
-{
-#ifdef RTCONFIG_NOTIFICATION_CENTER
-	char event[INET6_ADDRSTRLEN + 16];
-#endif
-	logmessage("httpd login lock", "Detect abnormal logins at %d times from %s in login.", DEFAULT_LOGIN_MAX_NUM, address);
-#ifdef RTCONFIG_NOTIFICATION_CENTER
-	snprintf(event, sizeof(event), "{\"IP\":\"%s\"}", address);
-	SEND_NT_EVENT(ADMIN_LOGIN_FAIL_LAN_WEB_EVENT, event);
-#endif
 }

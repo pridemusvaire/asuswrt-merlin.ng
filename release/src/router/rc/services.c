@@ -53,6 +53,99 @@
 #include <networkmap.h>
 #include "flash_mtd.h"
 
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+#define HTTPD_UPGRADE_DIRECTORY "/tmp/httpd-upgrade"
+#define HTTPD_UPGRADE_IMAGE HTTPD_UPGRADE_DIRECTORY "/linux.trx"
+#define HTTPD_UPGRADE_IDENTITY HTTPD_UPGRADE_DIRECTORY "/identity"
+
+static int
+httpd_upgrade_spool_present(void)
+{
+	struct stat st;
+
+	if (lstat(HTTPD_UPGRADE_DIRECTORY, &st) != 0)
+		return errno != ENOENT;
+	if (!S_ISDIR(st.st_mode))
+		return 1;
+	if (lstat(HTTPD_UPGRADE_IMAGE, &st) == 0 || errno != ENOENT)
+		return 1;
+	if (lstat(HTTPD_UPGRADE_IDENTITY, &st) == 0 || errno != ENOENT)
+		return 1;
+	return 0;
+}
+
+static int
+httpd_upgrade_spool_valid(void)
+{
+	int directory_fd = -1, image_fd = -1, identity_fd = -1;
+	int valid = 0;
+	ssize_t count;
+	size_t identity_len = 0;
+	struct stat directory, image, opened, identity_file;
+	unsigned long long expected_device, expected_inode, expected_size;
+	char identity[96];
+	char trailing;
+
+	directory_fd = open(HTTPD_UPGRADE_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (directory_fd < 0 || fstat(directory_fd, &directory) != 0 ||
+	    !S_ISDIR(directory.st_mode) || directory.st_uid != 0 ||
+	    (directory.st_mode & 07777) != 0700)
+		goto done;
+	identity_fd = openat(directory_fd, "identity", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (identity_fd < 0 || fstat(identity_fd, &identity_file) != 0 ||
+	    !S_ISREG(identity_file.st_mode) || identity_file.st_uid != 0 ||
+	    identity_file.st_nlink != 1 || (identity_file.st_mode & 0777) != 0600 ||
+	    identity_file.st_size <= 0 || identity_file.st_size >= sizeof(identity))
+		goto done;
+	while (identity_len < (size_t)identity_file.st_size) {
+		count = read(identity_fd, identity + identity_len,
+			identity_file.st_size - identity_len);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			goto done;
+		identity_len += count;
+	}
+	do {
+		count = read(identity_fd, identity + identity_len, 1);
+	} while (count < 0 && errno == EINTR);
+	if (count != 0)
+		goto done;
+	identity[identity_len] = '\0';
+	if (sscanf(identity, "%llu %llu %llu%c", &expected_device,
+		&expected_inode, &expected_size, &trailing) != 3)
+		goto done;
+	image_fd = openat(directory_fd, "linux.trx", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (image_fd < 0 || fstat(image_fd, &opened) != 0 || lstat(HTTPD_UPGRADE_IMAGE, &image) != 0 ||
+	    !S_ISREG(opened.st_mode) || opened.st_uid != 0 || opened.st_nlink != 1 ||
+	    (opened.st_mode & 0777) != 0600 || opened.st_dev != image.st_dev ||
+	    opened.st_ino != image.st_ino || !S_ISREG(image.st_mode) ||
+	    image.st_uid != 0 || image.st_nlink != 1 || (image.st_mode & 0777) != 0600 ||
+	    (unsigned long long)opened.st_dev != expected_device ||
+	    (unsigned long long)opened.st_ino != expected_inode ||
+	    (unsigned long long)opened.st_size != expected_size)
+		goto done;
+	valid = 1;
+done:
+	if (identity_fd >= 0)
+		close(identity_fd);
+	if (image_fd >= 0)
+		close(image_fd);
+	if (directory_fd >= 0)
+		close(directory_fd);
+	return valid;
+}
+
+static void
+upgrade_abort_invalid_spool(int stop_commit)
+{
+	if (stop_commit == 0)
+		nvram_unset(ASUS_STOP_COMMIT);
+	nvram_set("sys_reboot_reason", "rc_upg_spool");
+	kill(1, SIGTERM);
+}
+#endif
+
 #ifdef RTCONFIG_DNSMASQ_BLOCKLIST
 #define DNSMASQ_BLOCKLIST_LOG	"/var/log/dnsmasq_blocklist.log"
 #define DNSMASQ_BLOCKLIST_EXTERNAL_BYTES	(10 * 1024 * 1024)
@@ -3232,6 +3325,11 @@ int dnsmasq_script_main(int argc, char **argv)
 
 #if defined(RTCONFIG_AMAS)
 	amaslib_lease_main(argc, argv);
+#endif
+#ifdef CONFIG_BCMWL5
+	/* Only lease changes can change guest ARP bindings (not init, tftp or arp events). */
+	if (argc > 1 && (!strcmp(argv[1], "add") || !strcmp(argv[1], "old") || !strcmp(argv[1], "del")))
+		guest_arp_filter_refresh();
 #endif
 	nmp_get_vendorclass(argc, argv);
 	return 0;
@@ -14783,16 +14881,14 @@ again:
 			}
 
 #if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
-#ifndef RTCONFIG_ERPTEST
-			stop_usb();
-#else
-			stop_usb(0);
-#endif
+			stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 			stop_usbled();
 #endif
-			remove_storage_main(1);
-			remove_usb_module();
+			if (remove_storage_main(1))
+				logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+			else
+				remove_usb_module();
 #endif
 
 #endif
@@ -14906,16 +15002,14 @@ again:
 				modprobe_r("wl");
 #ifdef RTCONFIG_USB
 #if defined(RTN53)
-#ifndef RTCONFIG_ERPTEST
-				stop_usb();
-#else
-				stop_usb(0);
-#endif
+				stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 				stop_usbled();
 #endif
-				remove_storage_main(1);
-				remove_usb_module();
+				if (remove_storage_main(1))
+					logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+				else
+					remove_usb_module();
 #endif
 #endif
 #endif
@@ -15015,7 +15109,6 @@ again:
 					unlink(HTTPD_UPGRADE_DIRECTORY "/tcfw.bin");
 					unlink(HTTPD_UPGRADE_DIRECTORY "/ras.bin");
 					unlink(HTTPD_UPGRADE_IDENTITY);
-					rmdir(HTTPD_UPGRADE_DIRECTORY);
 				}
 #endif
 
@@ -15073,6 +15166,13 @@ again:
 	}
 	else if(strcmp(script, "upgrade") == 0) {
 		int stop_commit;
+		#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE) && !defined(RTCONFIG_PIPEFW)
+		if ((action & RC_SERVICE_START) &&
+		    (!httpd_upgrade_spool_present() || !httpd_upgrade_spool_valid())) {
+			_dprintf("upgrade: refusing missing or invalid private firmware spool before service stop\n");
+			goto skip;
+		}
+		#endif
 		restore_config_before_firmware_downgrade();
 		stop_commit = nvram_get_int(ASUS_STOP_COMMIT);
 		if(stop_commit == 0) {
@@ -15080,6 +15180,41 @@ again:
 			wait_action_idle(10);
 		}
 		if(action&RC_SERVICE_STOP) {
+#ifdef RTCONFIG_USB
+			nvram_unset("upgrade_usb_error");
+#if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
+			stop_dnsmasq();
+#if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
+			stop_app();
+#endif
+			if (remove_storage_main(1)) {
+				logmessage("usb", "Firmware upgrade refused; USB swap or filesystem could not be stopped safely");
+				restart_nas_services(0, 1, 0);
+#if defined(RTCONFIG_APP_PREINSTALLED) || defined(RTCONFIG_APP_NETINSTALLED)
+				start_app();
+#endif
+				start_dnsmasq();
+				run_custom_script("service-event", 120, "start", "upgrade");
+				nvram_set("upgrade_usb_error", "1");
+				if (stop_commit == 0)
+					nvram_unset(ASUS_STOP_COMMIT);
+				run_custom_script("service-event-end", 0, "start", "upgrade");
+				nvptr = NULL;
+				goto skip;
+			}
+			if (get_model() == MODEL_RTAC53U){
+				eval("wlconf", "eth1", "down");
+				eval("wlconf", "eth2", "down");
+				modprobe_r("wl_high");
+				modprobe_r("wl");
+			}
+			stop_usb_program(0);
+#ifndef RTCONFIG_NO_USBPORT
+			stop_usbled();
+#endif
+			remove_usb_module();
+#endif
+#endif
 #ifdef RTCONFIG_RGBLED
 			RGB_LED_STATUS_T rgb_cfg;
 			__nv_to_rgb("0,0,0,6,-2,0", &rgb_cfg);
@@ -15103,10 +15238,6 @@ again:
 			eval("/usr/sbin/modem_status.sh", "bytes+");
 #endif
 
-#ifdef RTCONFIG_USB
-			eval("/sbin/ejusb", "-1", "0");
-			logmessage("usb", "USB is ejected");
-#endif
 		   if(!(nvram_match("webs_state_flag", "1") && nvram_match("webs_state_upgrade", "0")))
 			stop_wanduck();
 
@@ -15122,28 +15253,6 @@ again:
 #endif
 #if defined(RTN56U)
 			stop_if_misc();
-#endif
-#ifdef RTCONFIG_USB
-			/* fix upgrade fail issue : remove wl_high before rmmod ehci_hcd */
-			if (get_model() == MODEL_RTAC53U){
-				eval("wlconf", "eth1", "down");
-				eval("wlconf", "eth2", "down");
-				modprobe_r("wl_high");
-				modprobe_r("wl");
-			}
-
-#if !defined(RTN53) && !defined(RTN56UB1) && !defined(RTN56UB2) && !defined(RTAC1200GA1) && !defined(RTAC1200GU)
-#ifndef RTCONFIG_ERPTEST
-			stop_usb();
-#else
-			stop_usb(0);
-#endif
-#ifndef RTCONFIG_NO_USBPORT
-			stop_usbled();
-#endif
-			remove_storage_main(1);
-			remove_usb_module();
-#endif
 #endif
 			remove_conntrack();
 			stop_udhcpc(-1);
@@ -15215,6 +15324,13 @@ again:
 
 			/* flash it if exists */
 			if (f_exists(upgrade_file)) {
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before validation\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
+				}
+#endif
 				pre_firmware_upgrade(upgrade_file);
 #ifdef RTCONFIG_CONCURRENTREPEATER
 #ifdef RPAC68U
@@ -15236,16 +15352,14 @@ again:
 				modprobe_r("wl");
 #ifdef RTCONFIG_USB
 #if defined(RTN53)
-#ifndef RTCONFIG_ERPTEST
-				stop_usb();
-#else
-				stop_usb(0);
-#endif
+				stop_usb_program(0);
 #ifndef RTCONFIG_NO_USBPORT
 				stop_usbled();
 #endif
-				remove_storage_main(1);
-				remove_usb_module();
+				if (remove_storage_main(1))
+					logmessage("usb", "USB storage remains mounted; leaving USB modules loaded");
+				else
+					remove_usb_module();
 #endif
 #endif
 #endif
@@ -15277,6 +15391,13 @@ again:
 					_dprintf("%s, stop and chk new root for %d seconds.\n", __func__, chk_time);
 					sleep(chk_time);
 				}
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before flash\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
+				}
+#endif
 #ifdef RTCONFIG_DUAL_TRX
 				/* If boot from 2nd firmware, write to 1st firmware first. */
 				select_upgrade_fw_order(fwpart);
@@ -15287,6 +15408,14 @@ again:
 						eval("mtd-write2", upgrade_file, "linux2");
 					else
 						eval("mtd-write", "-i", upgrade_file, "-d", fwpart[1]);
+				}
+#endif
+
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade && !httpd_upgrade_spool_valid()) {
+					_dprintf("upgrade: private firmware spool changed before flash\n");
+					upgrade_abort_invalid_spool(stop_commit);
+					goto skip;
 				}
 #endif
 
@@ -15352,6 +15481,13 @@ again:
 					modprobe_r("ecm");
 #endif
 				unlink(upgrade_file);
+#if defined(RTCONFIG_DSL_REMOTE) && !defined(RTCONFIG_SMALL_FW_UPDATE)
+				if (secure_upgrade) {
+					unlink(HTTPD_UPGRADE_DIRECTORY "/tcfw.bin");
+					unlink(HTTPD_UPGRADE_DIRECTORY "/ras.bin");
+					unlink(HTTPD_UPGRADE_IDENTITY);
+				}
+#endif
 				if (sw) {
 					_dprintf("switch to temp rootfilesystem..\n");
 					if (!(r = switch_root(TMP_ROOTFS_MNT_POINT))) {
@@ -20755,10 +20891,6 @@ _dprintf("nat_rule: the nat rule file was not ready. wait %d seconds...\n", retr
 
 	_dprintf("%s: apply the nat_rules (%s) state %d ret %d\n", __FUNCTION__, fn, nat_state, ret);
 	rule_apply_checking("services", __LINE__, NAT_RULES, ret);
-
-#ifdef RTCONFIG_OPENVPN
-//	run_ovpn_fw_nat_scripts();
-#endif
 
 	if (ret != 0)
 		return nvram_get_int("nat_state");

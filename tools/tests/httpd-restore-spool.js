@@ -8,6 +8,9 @@ const root = path.resolve(__dirname, '../..');
 const web = fs.readFileSync(path.join(root, 'release/src/router/httpd/web.c'), 'utf8');
 const archive = fs.readFileSync(path.join(root,
     'release/src/router/busybox/archival/libarchive/data_extract_all.c'), 'utf8');
+const imageApi = fs.readFileSync(path.join(root,
+    'release/src/router/shared/sysdeps/api-broadcom.c'), 'utf8');
+const services = fs.readFileSync(path.join(root, 'release/src/router/rc/services.c'), 'utf8');
 const body = (source, name) => {
     const match = source.match(new RegExp(`\\b${name}\\([^\\n]*\\)[^\\n]*\\n\\{([\\s\\S]*?)\\n\\}`));
     assert(match, name);
@@ -102,14 +105,18 @@ api.lstat = (name, result) => {
 
 try {
     for (const kind of ['fifo', 'symlink', 'regular']) {
-        const legacy = path.join(temp, `settings_u.prf-${kind}`);
-        const outside = path.join(temp, `outside-${kind}`);
-        fs.writeFileSync(outside, 'unchanged');
-        if (kind === 'fifo') execFileSync('mkfifo', [legacy]);
-        else if (kind === 'symlink') fs.symlinkSync(outside, legacy);
-        else fs.writeFileSync(legacy, 'attacker data', { mode: 0o666 });
-        assert.throws(() => fs.openSync(legacy, fs.constants.O_RDWR | fs.constants.O_CREAT |
-            fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600));
+        const legacyFiles = [];
+        for (const basename of ['settings_u.prf', 'openvpn_file']) {
+            const legacy = path.join(temp, `${basename}-${kind}`);
+            const outside = path.join(temp, `${basename}-outside-${kind}`);
+            fs.writeFileSync(outside, 'unchanged');
+            if (kind === 'fifo') execFileSync('mkfifo', [legacy]);
+            else if (kind === 'symlink') fs.symlinkSync(outside, legacy);
+            else fs.writeFileSync(legacy, 'attacker data', { mode: 0o666 });
+            assert.throws(() => fs.openSync(legacy, fs.constants.O_RDWR | fs.constants.O_CREAT |
+                fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600));
+            legacyFiles.push({ legacy, outside });
+        }
         const spool = activeSpool = emptySpool();
         assert(create(spool, api));
         assert.equal(fs.statSync(spool.directory).mode & 0o777, 0o700);
@@ -118,8 +125,10 @@ try {
         fs.writeSync(spool.file.fd, 'administrator backup');
         spool.complete = 1;
         assert(valid(spool, api));
-        assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
-        if (kind === 'regular') assert.equal(fs.readFileSync(legacy, 'utf8'), 'attacker data');
+        for (const { legacy, outside } of legacyFiles) {
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
+            if (kind === 'regular') assert.equal(fs.readFileSync(legacy, 'utf8'), 'attacker data');
+        }
         const directory = spool.directory;
         api.httpd_spool_clear(spool);
         assert(!fs.existsSync(directory));
@@ -171,8 +180,8 @@ try {
         const st = fs.lstatSync(name);
         createdLinks.add(`${st.dev}:${st.ino}`);
     };
-    assert.match(archive, /res = symlink\(file_header->link_target, dst_name\);\s*if \(res == 0\)\s*remember_created_link\(dst_name\);/);
-    assert.match(archive, /res = link\(hard_link, dst_name\);\s*if \(res == 0\)\s*remember_created_link\(dst_name\);/);
+    assert.match(archive, /create_or_remember_link\(&archive_handle->link_placeholders,\s*file_header->link_target,\s*dst_name,\s*0\);\s*remember_created_link\(dst_name\);/);
+    assert.match(archive, /create_or_remember_link\(&archive_handle->link_placeholders,\s*hard_link,\s*dst_name,\s*1\);/);
     const checkPath = new Function('name', 'include_leaf', 'api', `with (api) { ${pathCode} }`);
     const destination = path.join(temp, 'jffs');
     const outside = path.join(temp, 'etc');
@@ -227,6 +236,8 @@ assert.match(body(web, 'do_networkmap_file'), /"-C", spool\.directory[\s\S]*"tmp
 assert.match(body(web, 'do_networkmap_file'), /unlink\(client_path\)[\s\S]*unlink\(device_path\)/);
 const upload = body(web, 'do_upload_post');
 const restore = body(web, 'do_upload_cgi');
+const vpnUpload = body(web, 'do_vpnupload_post');
+const vpnCgi = body(web, 'do_vpnupload_cgi');
 assert.match(upload, /fwrite\(buf, 1, count, fifo\) != count/);
 assert.match(upload, /filelen > 0 \|\| ferror\(fifo\) \|\| fflush\(fifo\) != 0/);
 assert.match(upload, /httpd_spool_create\(&settings_spool\)/);
@@ -234,6 +245,19 @@ assert.match(upload, /if \(ret != 0\)\s*httpd_spool_clear\(&settings_spool\)/);
 assert.match(restore, /ret == 0 && httpd_spool_valid\(&settings_spool\) &&\s*sys_upload\(settings_spool.path\) == 0/);
 assert(restore.indexOf('sys_upload(') < restore.indexOf('nvram_commit()'));
 assert(restore.indexOf('sys_upload(') < restore.indexOf('sys_reboot()'));
+assert.match(web, /static struct httpd_restore_spool vpn_client_upload_spool;/);
+assert.doesNotMatch(web, /\/tmp\/openvpn_file|VPN_CLIENT_UPLOAD/);
+assert.match(vpnUpload, /httpd_spool_clear\(&vpn_client_upload_spool\)/);
+assert.match(vpnUpload, /httpd_spool_create\(&vpn_client_upload_spool\)/);
+assert.match(vpnUpload, /fputs\(post_buf, fifo\) == EOF/);
+assert.match(vpnUpload, /ferror\(fifo\) \|\| fflush\(fifo\) != 0/);
+assert.match(vpnUpload, /vpn_client_upload_spool\.complete = 1;\s*if \(!httpd_spool_valid\(&vpn_client_upload_spool\)\)/);
+assert.match(vpnUpload, /if \(ret != 0\)\s*httpd_spool_clear\(&vpn_client_upload_spool\)/);
+assert.match(vpnCgi, /ret == 0 && !httpd_spool_valid\(&vpn_client_upload_spool\)/);
+assert.match(vpnCgi, /read_config_file\(vpn_client_upload_spool\.path, unit\)/);
+assert.equal((vpnCgi.match(/set_ovpn_key\([^\n]*vpn_client_upload_spool\.path/g) || []).length, 7);
+assert(vpnCgi.indexOf('httpd_spool_valid') < vpnCgi.indexOf('read_config_file'));
+assert.match(vpnCgi, /httpd_spool_clear\(&vpn_client_upload_spool\);\s*$/);
 const jffsUpload = body(web, 'do_jffsupload_post');
 assert.match(jffsUpload, /fwrite\(post_buf, 1, count, fifo\) != count/);
 assert.match(jffsUpload, /filelen <= trailer_len \|\| ferror\(fifo\) \|\| fflush\(fifo\) != 0/);
@@ -244,9 +268,21 @@ assert.match(body(web, 'do_jffsupload_cgi'), /ret == 0 && httpd_spool_valid\(&jf
 assert.match(body(web, 'do_jffs_file'), /httpd_spool_valid\(&backup\)/);
 assert.match(body(web, 'prf_file'), /backup.complete = save_result == 0/);
 assert.match(body(web, 'prf_file'), /httpd_spool_clear\(&backup\)/);
+const upgradeHandler = web.indexOf('\n#else\nstatic void\ndo_upgrade_post');
+assert.notEqual(upgradeHandler, -1);
+const upgradeUpload = body(web.slice(upgradeHandler), 'do_upgrade_post');
+assert.match(upgradeUpload, /upload_stat\.st_size != upload_len/);
+assert.match(upgradeUpload, /upload_len \+= count;/);
+assert.doesNotMatch(upgradeUpload, /filelen\s*!=\s*upload_len/);
+assert.match(body(imageApi, 'check_imageheader'), /\*filelen\s*\+=\s*0x790000/);
+const upgradeCgi = body(web, 'do_upgrade_cgi');
+const failedStoppedUpgrade = upgradeCgi.slice(upgradeCgi.indexOf('if (stop_upgrade_once)'));
+assert.match(failedStoppedUpgrade, /websApply\(stream, "UpdateError_reboot\.asp"\);\s*sys_reboot\(\);/);
+assert.doesNotMatch(failedStoppedUpgrade, /start_upgrade_recover/);
+assert.doesNotMatch(services, /upgrade_recover/);
 const extract = body(archive, 'data_extract_all');
 assert(extract.indexOf('check_extract_path(dst_name,') < extract.indexOf('bb_make_directory('));
-assert(extract.indexOf('check_extract_path(hard_link, 1)') < extract.indexOf('link(hard_link, dst_name)'));
+assert(extract.indexOf('check_extract_path(hard_link, 1)') < extract.indexOf('create_or_remember_link('));
 assert.match(extract, /if \(hard_link\[0\] == '\/'\)/);
 assert(extract.indexOf('flags |= O_NOFOLLOW;') < extract.indexOf('dst_fd = xopen3('));
 

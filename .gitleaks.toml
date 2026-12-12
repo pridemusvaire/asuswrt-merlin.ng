@@ -1,0 +1,9 @@
+# Gitleaks configuration: default rules plus narrow, reasoned allowlist entries.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Dummy PEM fixture in ion's OpenVPN key-material test: the body is base64 'ABCDEFGH' and the IV is 0123456789ABCDEF. Not a real key."
+condition = "AND"
+paths = ['''^tools/tests/openvpn-key-material\.js$''']
+regexes = ['''DEK-Info: AES-256-CBC,0123456789ABCDEF''']

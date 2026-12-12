@@ -41,7 +41,8 @@
 #include <nvgfn.h>
 #endif
 
-/* utility function */
+#ifdef IGD_V2
+/* utility function (only the IGD v2 port-range actions use it) */
 static int is_numeric(const char * s)
 {
 	while(*s) {
@@ -50,6 +51,7 @@ static int is_numeric(const char * s)
 	}
 	return 1;
 }
+#endif /* IGD_V2 */
 
 static void
 BuildSendAndCloseSoapResp(struct upnphttp * h,
@@ -592,6 +594,8 @@ AddPortMapping(struct upnphttp * h, const char * action, const char * ns)
 }
 
 /* AddAnyPortMapping was added in WANIPConnection v2 */
+/* Registered in soapMethods[] only for IGD v2 (ion e4d0a4a604). */
+#ifdef IGD_V2
 static void
 AddAnyPortMapping(struct upnphttp * h, const char * action, const char * ns)
 {
@@ -759,6 +763,7 @@ AddAnyPortMapping(struct upnphttp * h, const char * action, const char * ns)
 		SoapError(h, 501, "Action Failed");
 	}
 }
+#endif /* IGD_V2 */
 
 static void
 GetSpecificPortMappingEntry(struct upnphttp * h, const char * action, const char * ns)
@@ -959,6 +964,8 @@ DeletePortMapping(struct upnphttp * h, const char * action, const char * ns)
 }
 
 /* DeletePortMappingRange was added in IGD spec v2 */
+/* Registered in soapMethods[] only for IGD v2 (ion e4d0a4a604). */
+#ifdef IGD_V2
 static void
 DeletePortMappingRange(struct upnphttp * h, const char * action, const char * ns)
 {
@@ -1022,6 +1029,20 @@ DeletePortMappingRange(struct upnphttp * h, const char * action, const char * ns
 
 	for(i = 0; i < number; i++)
 	{
+		if(GETFLAG(SECUREMODEMASK))
+		{
+			char int_ip[32];
+			struct in_addr int_ip_addr;
+			unsigned short iport;
+			unsigned int leaseduration = 0;
+			r = upnp_get_redirection_infos(port_list[i], protocol, &iport,
+			                               int_ip, sizeof(int_ip),
+			                               NULL, 0, NULL, 0,
+			                               &leaseduration);
+			if(r < 0 || inet_pton(AF_INET, int_ip, &int_ip_addr) != 1 ||
+			   h->clientaddr.s_addr != int_ip_addr.s_addr)
+				continue;
+		}
 		r = upnp_delete_redirection(port_list[i], protocol);
 		syslog(LOG_INFO, "%s: deleting external port: %hu, protocol: %s: %s",
 		       action, port_list[i], protocol, r < 0 ? "failed" : "ok");
@@ -1033,6 +1054,7 @@ DeletePortMappingRange(struct upnphttp * h, const char * action, const char * ns
 
 	ClearNameValueList(&data);
 }
+#endif /* IGD_V2 */
 
 static void
 GetGenericPortMappingEntry(struct upnphttp * h, const char * action, const char * ns)
@@ -1116,6 +1138,8 @@ GetGenericPortMappingEntry(struct upnphttp * h, const char * action, const char 
 }
 
 /* GetListOfPortMappings was added in the IGD v2 specification */
+/* Registered in soapMethods[] only for IGD v2 (ion e4d0a4a604). */
+#ifdef IGD_V2
 static void
 GetListOfPortMappings(struct upnphttp * h, const char * action, const char * ns)
 {
@@ -1293,6 +1317,7 @@ http://www.upnp.org/schemas/gw/WANIPConnection-v2.xsd">
 
 	ClearNameValueList(&data);
 }
+#endif /* IGD_V2 */
 
 #ifdef ENABLE_L3F_SERVICE
 static void
@@ -3219,9 +3244,11 @@ soapMethods[] =
 	{ "SetConnectionType", SetConnectionType},
 	{ "RequestConnection", RequestConnection},
 	{ "ForceTermination", ForceTermination},
+#ifdef IGD_V2
 	{ "AddAnyPortMapping", AddAnyPortMapping},
 	{ "DeletePortMappingRange", DeletePortMappingRange},
 	{ "GetListOfPortMappings", GetListOfPortMappings},
+#endif /* IGD_V2 */
 #ifdef ENABLE_L3F_SERVICE
 	/* Layer3Forwarding */
 	{ "SetDefaultConnectionService", SetDefaultConnectionService},

@@ -344,9 +344,13 @@ int f_write(const char *path, const void *buffer, int len, unsigned flags, unsig
 	{
 		f = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
 				 ((flags & FW_APPEND) ? O_APPEND : 0), cmode);
+		/* Older firmware created files with umask 0, so a root-owned file on JFFS
+		 * can still be group/world-writable. Tighten it instead of refusing it,
+		 * or settings saved through f_write fail forever after an upgrade. */
 		if (f >= 0 && root_writer && !pseudo_file &&
 		    (fstat(f, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
-		     st.st_nlink != 1 || (st.st_mode & 0022))) {
+		     st.st_nlink != 1 ||
+		     ((st.st_mode & 0022) && fchmod(f, st.st_mode & 07755) != 0))) {
 			close(f);
 			f = -1;
 			errno = EPERM;

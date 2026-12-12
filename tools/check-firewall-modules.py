@@ -9,7 +9,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
 parser.add_argument('--source', type=pathlib.Path, default=ROOT / 'release/src/router/rc/firewall.c')
-parser.add_argument('--config', type=pathlib.Path, default=ROOT / 'release/src-rt-6.x.4708/linux/linux-2.6/config_base.6a')
+parser.add_argument('--config', type=pathlib.Path, default=ROOT / 'release/src-rt-7.14.114.x/src/linux/linux-2.6/config_base.6a')
 args = parser.parse_args()
 source = args.source.read_text()
 config = dict(re.findall(r'^(CONFIG_[A-Z0-9_]+)=(\w+)$', args.config.read_text(), re.M))

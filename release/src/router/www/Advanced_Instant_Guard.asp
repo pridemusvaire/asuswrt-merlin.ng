@@ -111,8 +111,8 @@ function update_ipsec_log() {
 		},
 		success: function(xml) {
 			var ipsecXML = xml.getElementsByTagName("ipsec");
-			var ipsec_log = ipsecXML[0].firstChild.nodeValue.trim();
-			$("textarea#textarea").html(ipsec_log);
+					var ipsec_log = ipsecXML[0].textContent;
+					$("textarea#textarea").val(ipsec_log);
 		}
 	});
 }
@@ -134,6 +134,9 @@ function set_ig_config(_status){
 }
 function update_ipsec_conn(){
 	var statusText = [[""], ["<#Connected#>"], ["<#Connecting_str#>"], ["<#Connecting_str#>"]]
+	var encodeCell = function(value) {
+		return htmlEnDeCode.htmlEncode(value == undefined ? "" : String(value));
+	};
 	var get_ipsec_conn = httpApi.hookGet("get_ipsec_conn", true);
 	var parseArray = [];
 	get_ipsec_conn.forEach(function(item, index, array){
@@ -144,14 +147,14 @@ function update_ipsec_conn(){
 					var itemCol = itemRow[i].split('>');
 					var eachRuleArray = new Array();
 					if(itemCol[6].indexOf("IG") != -1){
-						eachRuleArray.push(itemCol[0]);//ipaddr
-						eachRuleArray.push(statusText[itemCol[1]]);//conn_status
-						eachRuleArray.push(itemCol[2]);//conn_period
+						eachRuleArray.push(encodeCell(itemCol[0]));//ipaddr
+						eachRuleArray.push(encodeCell(statusText[itemCol[1]]));//conn_status
+						eachRuleArray.push(encodeCell(itemCol[2]));//conn_period
 						var device = itemCol[3];
 						if(itemCol[7] != undefined && itemCol[7] != "")
 							device = itemCol[7];
-						eachRuleArray.push(device);//account or device name
-						eachRuleArray.push(itemCol[4]);//psk_reauth_time
+						eachRuleArray.push(encodeCell(device));//account or device name
+						eachRuleArray.push(encodeCell(itemCol[4]));//psk_reauth_time
 						parseArray.push(eachRuleArray);
 					}
 				}
@@ -193,7 +196,7 @@ function update_ipsec_conn(){
 				<tr>
 					<td align="left" valign="top">
 						<div id="ipsec_view_log_panel" class="ipsec_view_log_panel" style="padding:15px;">
-							<textarea cols="63" rows="44" wrap="off" readonly="readonly" id="textarea" style="width:99%; font-family:'Courier New', Courier, mono; font-size:11px;background:#475A5F;color:#FFFFFF;resize:none;"><% nvram_dump("ipsec.log",""); %></textarea>
+							<textarea cols="63" rows="44" wrap="off" readonly="readonly" id="textarea" style="width:99%; font-family:'Courier New', Courier, mono; font-size:11px;background:#475A5F;color:#FFFFFF;resize:none;"><% nvram_dump_html("ipsec.log",""); %></textarea>
 							<div style='text-align:center;margin-top:15px;'>
 								<input class="button_gen" onclick="cancel_viewLog();" type="button" value="<#CTL_Cancel#>"/>
 								<input class="button_gen" onclick="clear_viewLog();" type="button" value="<#CTL_clear#>"/>

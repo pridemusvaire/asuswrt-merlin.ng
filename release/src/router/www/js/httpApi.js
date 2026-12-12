@@ -289,6 +289,7 @@ var httpApi ={
 		delete postData.isError;
 
 		var formData = new FormData();
+		formData.append('csrf_token', document.import_cert_form.csrf_token.value);
 		for(var key in postData){
 			if(postData.hasOwnProperty(key)){
 				formData.append(key, postData[key]);
@@ -814,13 +815,17 @@ var httpApi ={
 	},
 
 	"isAlive": function(hostOrigin, token, callback){
-		window.chdom = callback;
-		$.getJSON(hostOrigin + "/chdom.json?hostname=" + token + "&callback=?");
+		var probe = new Image();
+		probe.onload = callback;
+		probe.src = hostOrigin + "/chdom.gif?hostname=" + encodeURIComponent(token) + "&_=" + new Date().getTime();
+		return probe;
 	},
 
 	"checkCap": function(targetOrigin, callback){
-		window.chcap = callback;
-		$.getJSON(targetOrigin + "/chcap.json?callback=?");
+		var probe = new Image();
+		probe.onload = callback;
+		probe.src = targetOrigin + "/chcap.gif?_=" + new Date().getTime();
+		return probe;
 	},
 
 	"cleanLog": function(path, callback) {

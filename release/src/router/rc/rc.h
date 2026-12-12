@@ -269,7 +269,7 @@ static inline int before(int ver1, int ver2)
 #define FIREWALL_RULES_DIR "/tmp/ppp/firewall"
 #define FIREWALL_RULES(name) FIREWALL_RULES_DIR "/" name
 #define NAT_RULES	FIREWALL_RULES("nat_rules")
-#define REDIRECT_RULES	"/tmp/redirect_rules"
+#define REDIRECT_RULES	FIREWALL_RULES("redirect_rules")
 
 #ifdef RTCONFIG_CONNTRACK
 extern void conntrack_check(int action);
@@ -1500,6 +1500,9 @@ extern void start_lan_wl(void);
 extern void restart_wl(void);
 extern void lanaccess_mssid(const char *ifname_in, int mode);
 extern void lanaccess_wl(void);
+#ifdef CONFIG_BCMWL5
+extern void guest_arp_filter_refresh(void);
+#endif
 #ifdef RTCONFIG_FBWIFI
 extern void stop_fbwifi_check();
 extern void start_fbwifi_check();
@@ -1995,7 +1998,7 @@ extern void start_usblpsrv(void);
 extern int ejusb_main(int argc, char *argv[]);
 extern int __ejusb_main(const char *port_path, int unplug);
 extern void webdav_account_default(void);
-extern void remove_storage_main(int shutdn);
+extern int remove_storage_main(int shutdn);
 #ifndef RTCONFIG_NO_USBPORT
 extern int start_usbled(void);
 extern int stop_usbled(void);

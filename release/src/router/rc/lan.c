@@ -5634,6 +5634,50 @@ static int guest_arp_save_state(int dirfd, guest_arp_binding_t *bindings, int co
 	return -1;
 }
 
+static int guest_arp_bindings_equal(guest_arp_binding_t *old_bindings, int old_count,
+				    guest_arp_binding_t *new_bindings, int new_count)
+{
+	int i;
+
+	if (old_count != new_count)
+		return 0;
+	for (i = 0; i < new_count; ++i) {
+		if (guest_arp_binding_find(old_bindings, old_count, new_bindings[i].ifname,
+			new_bindings[i].mac, new_bindings[i].ip) < 0)
+			return 0;
+	}
+	return 1;
+}
+
+/* True when every active guest interface still jumps to the source chain, i.e. the
+ * ebtables rules were not flushed since the last refresh. */
+static int guest_arp_jumps_present(char ifnames[][IFNAMSIZ], int count)
+{
+	char line[256], match[IFNAMSIZ + 8];
+	int found[GUEST_ARP_MAX_IFACES] = { 0 };
+	int i, missing = count;
+	FILE *fp;
+
+	if (count == 0)
+		return 1;
+	fp = popen("ebtables --concurrent -t filter -L INPUT", "r");
+	if (!fp)
+		return 0;
+	while (missing && fgets(line, sizeof(line), fp)) {
+		if (!strstr(line, "-j " GUEST_ARP_SOURCE_CHAIN))
+			continue;
+		for (i = 0; i < count; ++i) {
+			snprintf(match, sizeof(match), "-i %s ", ifnames[i]);
+			if (!found[i] && strstr(line, match)) {
+				found[i] = 1;
+				--missing;
+			}
+		}
+	}
+	pclose(fp);
+	return missing == 0;
+}
+
 void guest_arp_filter_refresh(void)
 {
 	char ifnames[GUEST_ARP_MAX_IFACES][IFNAMSIZ] = {{0}};
@@ -5691,21 +5735,6 @@ void guest_arp_filter_refresh(void)
 			continue;
 
 		guest_arp_add_ifname(active_ifnames, &active_count, ifnames[i]);
-		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
-			"-j", "DROP") == 0)
-			;
-		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
-			"-j", "DROP") == 0)
-			;
-		if (GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
-			"-j", "DROP") != 0 ||
-		    GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
-			"-j", "DROP") != 0)
-			goto fail;
 		if (guest_arp_collect_lease_bindings(current_bindings, &current_count,
 			ifnames[i]) != 0)
 			goto fail;
@@ -5714,27 +5743,73 @@ void guest_arp_filter_refresh(void)
 	for (i = 0; i < old_count; ++i)
 		guest_arp_add_ifname(cleanup_ifnames, &cleanup_count, old_bindings[i].ifname);
 
+	/* No guest isolation now or before: there are no rules to add or remove. */
+	if (active_count == 0 && old_count == 0)
+		goto out;
+	/* Lease events are frequent. Rebuilding deletes and re-adds every rule, which
+	 * briefly opens a gap; skip it when nothing changed and the rules survived. */
+	if (guest_arp_bindings_equal(old_bindings, old_count, current_bindings, current_count) &&
+	    guest_arp_jumps_present(active_ifnames, active_count))
+		goto out;
+
+	for (i = 0; i < active_count; ++i) {
+		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
+			"-j", "DROP") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
+			"-j", "DROP") == 0)
+			;
+		if (GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
+			"-j", "DROP") != 0 ||
+		    GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
+			"-j", "DROP") != 0)
+			goto fail;
+	}
+
 	GUEST_ARP_EBTABLES("-N", GUEST_ARP_SOURCE_CHAIN);
 	for (i = 0; i < current_count; ++i) {
 		guest_arp_binding_t *binding = &current_bindings[i];
 		if (!strcmp(binding->mac, "-") && !strcmp(binding->ip, "-"))
 			continue;
-		if (guest_arp_binding_find(old_bindings, old_count, binding->ifname,
-			binding->mac, binding->ip) >= 0)
-			continue;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", binding->ifname,
+			"-s", binding->mac, "-p", "ipv4", "--ip-src", binding->ip,
+			"-j", "ACCEPT") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", binding->ifname,
+			"-s", binding->mac, "-p", "ipv4", "--ip-src", binding->ip,
+			"-j", "RETURN") == 0)
+			;
 		if (GUEST_ARP_EBTABLES("-I", GUEST_ARP_SOURCE_CHAIN, "1", "-i", binding->ifname,
 			"-s", binding->mac, "-p", "ipv4", "--ip-src", binding->ip,
-			"-j", "ACCEPT") != 0)
+			"-j", "RETURN") != 0)
 			goto fail;
 	}
 
 	for (i = 0; i < active_count; ++i) {
-		if (guest_arp_binding_find(old_bindings, old_count,
-			active_ifnames[i], "-", "-") >= 0)
-			continue;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", active_ifnames[i],
+			"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,
+			"--mark-target", "CONTINUE") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", active_ifnames[i],
+			"-p", "ipv4", "--ip-proto", "udp", "--ip-sport", "68",
+			"--ip-dport", "67", "-j", "ACCEPT") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", active_ifnames[i],
+			"-p", "ipv4", "-j", "DROP") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i],
+			"-p", "ipv4", "-j", GUEST_ARP_SOURCE_CHAIN) == 0)
+			;
 		if (GUEST_ARP_EBTABLES("-I", GUEST_ARP_SOURCE_CHAIN, "1", "-i", active_ifnames[i],
 			"-p", "ipv4", "--ip-proto", "udp", "--ip-sport", "68",
 			"--ip-dport", "67", "-j", "ACCEPT") != 0 ||
+		    GUEST_ARP_EBTABLES("-I", GUEST_ARP_SOURCE_CHAIN, "1", "-i", active_ifnames[i],
+			"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,
+			"--mark-target", "CONTINUE") != 0 ||
 		    GUEST_ARP_EBTABLES("-A", GUEST_ARP_SOURCE_CHAIN, "-i", active_ifnames[i],
 			"-p", "ipv4", "-j", "DROP") != 0 ||
 		    GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i],
@@ -5752,6 +5827,10 @@ void guest_arp_filter_refresh(void)
 			"-s", binding->mac, "-p", "ipv4", "--ip-src", binding->ip,
 			"-j", "ACCEPT") == 0)
 			;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", binding->ifname,
+			"-s", binding->mac, "-p", "ipv4", "--ip-src", binding->ip,
+			"-j", "RETURN") == 0)
+			;
 	}
 
 	for (i = 0; i < cleanup_count; ++i) {
@@ -5763,6 +5842,10 @@ void guest_arp_filter_refresh(void)
 			;
 		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", cleanup_ifnames[i],
 			"-p", "ipv4", "-j", "DROP") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", cleanup_ifnames[i],
+			"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,
+			"--mark-target", "CONTINUE") == 0)
 			;
 		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", cleanup_ifnames[i],
 			"-p", "ipv4", "--ip-proto", "udp", "--ip-sport", "68",
@@ -5888,6 +5971,16 @@ void lanaccess_mssid(const char *limited_ifname, int mode)
 	snprintf(lan_subnet, sizeof(lan_subnet), "%s/%s", nvram_safe_get("lan_ipaddr"), nvram_safe_get("lan_netmask"));
 	eval("ebtables", "-t", "broute", mode ? "-A" : "-D", "BROUTING", "-i", ifname_real, "-p", "ipv4", "--ip-dst", lan_subnet, "--ip-proto", "tcp", "-j", "DROP");
 #else
+#ifdef RTCONFIG_IPV6
+	while (eval("ebtables", "-t", "filter", "-D", "INPUT", "-i", lifname,
+		"-p", "IPv6", "-j", "mark", "--mark-or", BIT_GUEST_IPV6,
+		"--mark-target", "CONTINUE") == 0)
+		;
+	if (mode && eval("ebtables", "-t", "filter", "-I", "INPUT", "1", "-i", lifname,
+		"-p", "IPv6", "-j", "mark", "--mark-or", BIT_GUEST_IPV6,
+		"--mark-target", "CONTINUE") != 0)
+		syslog(LOG_ERR, "guest IPv6 isolation mark failed on %s", lifname);
+#endif
 	snprintf(cap_subnet, sizeof(cap_subnet), "%s/%s", nvram_safe_get("lan_ipaddr"), nvram_safe_get("lan_netmask"));
 	eval("ebtables", mode ? "-A" : "-D", "INPUT", "-i", lifname, "-p", "ipv4", "--ip-proto", "udp", "--ip-dport", "5351", "-j", "DROP");
 	while (eval("ebtables", "-t", "filter", "-D", "INPUT", "-i", lifname,
@@ -5903,13 +5996,12 @@ void lanaccess_mssid(const char *limited_ifname, int mode)
 	if ((sw_mode()!=SW_MODE_REPEATER && strcmp(lifname, nvram_safe_get("wl0.1_ifname"))) && nvram_match("wifison_ready", "1"))
 #endif
 	{
-#if defined(RTCONFIG_BCMARM) \
- || (defined(RTCONFIG_QCA) && LINUX_KERNEL_VERSION >= KERNEL_VERSION(3,14,0))
-		if (!is_router_mode())
-#endif
-		{
-			eval("ebtables", mode ? "-A" : "-D", "FORWARD", "-i", lifname, "-j", "DROP"); //ebtables FORWARD: "for frames being forwarded by the bridge"
-			eval("ebtables", mode ? "-A" : "-D", "FORWARD", "-o", lifname, "-j", "DROP"); // so that traffic via host and nat is passed
+		if (mode) {
+			eval("ebtables", "-I", "FORWARD", "1", "-i", lifname, "-j", "DROP"); //ebtables FORWARD: "for frames being forwarded by the bridge"
+			eval("ebtables", "-I", "FORWARD", "1", "-o", lifname, "-j", "DROP"); // so that traffic via host and nat is passed
+		} else {
+			eval("ebtables", "-D", "FORWARD", "-i", lifname, "-j", "DROP");
+			eval("ebtables", "-D", "FORWARD", "-o", lifname, "-j", "DROP");
 		}
  	}
 
@@ -6216,6 +6308,9 @@ void lanaccess_wl(void)
 #endif
 #ifdef RTCONFIG_CAPTIVE_PORTAL
 	CP_lanaccess_wl();
+#endif
+#ifdef CONFIG_BCMWL5
+	guest_arp_filter_refresh();
 #endif
 	setup_leds();   // Refresh LED state if in Stealth Mode
 }
