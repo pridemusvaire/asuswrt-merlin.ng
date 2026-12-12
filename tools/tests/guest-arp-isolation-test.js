@@ -131,7 +131,8 @@ assert.match(guestIsolation,
 	/while \(eval\("ebtables", "-t", "filter", "-D", "INPUT", "-i", lifname,[\s\S]*?"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,[\s\S]*?"--mark-target", "CONTINUE"\) == 0\)/);
 assert.match(guestIsolation,
 	/if \(mode && eval\("ebtables", "-t", "filter", "-I", "INPUT", "1", "-i", lifname,[\s\S]*?"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,[\s\S]*?"--mark-target", "CONTINUE"\) != 0\)/);
-const guestIpv4Filter = firewall.match(/static void write_guest_ipv4_input_rules\([\s\S]*?\n\}/)[0];
+// Match the definition, not the forward declaration earlier in firewall.c.
+const guestIpv4Filter = firewall.match(/static void write_guest_ipv4_input_rules\([^;{]*\)\n\{[\s\S]*?\n\}/)[0];
 assert.match(guestIpv4Filter, /-A INPUT -m mark --mark %s\/%s -d %s -p tcp --dport 53 -j ACCEPT/);
 assert.match(guestIpv4Filter, /-A INPUT -m mark --mark %s\/%s -d %s -p udp --dport 53 -j ACCEPT/);
 assert.match(guestIpv4Filter, /-A INPUT -m mark --mark %s\/%s -p udp --dport 67 -j ACCEPT/);

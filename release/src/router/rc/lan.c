@@ -5649,20 +5649,22 @@ static int guest_arp_bindings_equal(guest_arp_binding_t *old_bindings, int old_c
 	return 1;
 }
 
-/* True when every active guest interface still jumps to the source chain, i.e. the
- * ebtables rules were not flushed since the last refresh. */
-static int guest_arp_jumps_present(char ifnames[][IFNAMSIZ], int count)
+/* Mark in found[] which active guest interfaces still jump to the source chain.
+ * A missing jump means ebtables was flushed since the last refresh. Returns how
+ * many are missing (all of them if ebtables cannot be listed). */
+static int guest_arp_jumps_scan(char ifnames[][IFNAMSIZ], int count, int *found)
 {
 	char line[256], match[IFNAMSIZ + 8];
-	int found[GUEST_ARP_MAX_IFACES] = { 0 };
 	int i, missing = count;
 	FILE *fp;
 
+	for (i = 0; i < count; ++i)
+		found[i] = 0;
 	if (count == 0)
-		return 1;
+		return 0;
 	fp = popen("ebtables --concurrent -t filter -L INPUT", "r");
 	if (!fp)
-		return 0;
+		return count;
 	while (missing && fgets(line, sizeof(line), fp)) {
 		if (!strstr(line, "-j " GUEST_ARP_SOURCE_CHAIN))
 			continue;
@@ -5675,7 +5677,36 @@ static int guest_arp_jumps_present(char ifnames[][IFNAMSIZ], int count)
 		}
 	}
 	pclose(fp);
-	return missing == 0;
+	return missing;
+}
+
+/* Drop an interface's entries from the saved state, so the rebuild below
+ * reinstalls all of its rules (the per-interface and per-binding steps skip
+ * anything the saved state says is already present). */
+static void guest_arp_forget_ifname(guest_arp_binding_t *bindings, int *count, const char *ifname)
+{
+	int i, kept = 0;
+
+	for (i = 0; i < *count; ++i) {
+		if (!strcmp(bindings[i].ifname, ifname))
+			continue;
+		if (kept != i)
+			bindings[kept] = bindings[i];
+		++kept;
+	}
+	*count = kept;
+}
+
+/* Interfaces whose jump is gone were flushed: forget their saved state. */
+static void guest_arp_forget_flushed(guest_arp_binding_t *bindings, int *count,
+				     char ifnames[][IFNAMSIZ], int ifcount, const int *found)
+{
+	int i;
+
+	for (i = 0; i < ifcount; ++i) {
+		if (!found[i])
+			guest_arp_forget_ifname(bindings, count, ifnames[i]);
+	}
 }
 
 void guest_arp_filter_refresh(void)
@@ -5689,6 +5720,7 @@ void guest_arp_filter_refresh(void)
 	guest_arp_binding_t current_bindings[GUEST_ARP_MAX_BINDINGS];
 	int count = 0, active_count = 0, cleanup_count = 0;
 	int old_count, current_count = 0, i, unit, subunit, lock, state_dirfd = -1;
+	int jump_found[GUEST_ARP_MAX_IFACES], jumps_missing;
 
 	lock = file_lock("guest-arp");
 	if (lock < 0)
@@ -5748,27 +5780,11 @@ void guest_arp_filter_refresh(void)
 		goto out;
 	/* Lease events are frequent. Rebuilding deletes and re-adds every rule, which
 	 * briefly opens a gap; skip it when nothing changed and the rules survived. */
-	if (guest_arp_bindings_equal(old_bindings, old_count, current_bindings, current_count) &&
-	    guest_arp_jumps_present(active_ifnames, active_count))
+	jumps_missing = guest_arp_jumps_scan(active_ifnames, active_count, jump_found);
+	if (jumps_missing == 0 &&
+	    guest_arp_bindings_equal(old_bindings, old_count, current_bindings, current_count))
 		goto out;
-
-	for (i = 0; i < active_count; ++i) {
-		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
-			"-j", "DROP") == 0)
-			;
-		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
-			"-j", "DROP") == 0)
-			;
-		if (GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
-			"-j", "DROP") != 0 ||
-		    GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
-			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
-			"-j", "DROP") != 0)
-			goto fail;
-	}
+	guest_arp_forget_flushed(old_bindings, &old_count, active_ifnames, active_count, jump_found);
 
 	GUEST_ARP_EBTABLES("-N", GUEST_ARP_SOURCE_CHAIN);
 	for (i = 0; i < current_count; ++i) {
@@ -5790,6 +5806,21 @@ void guest_arp_filter_refresh(void)
 	}
 
 	for (i = 0; i < active_count; ++i) {
+		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
+			"-j", "DROP") == 0)
+			;
+		while (GUEST_ARP_EBTABLES("-D", "INPUT", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
+			"-j", "DROP") == 0)
+			;
+		if (GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-solicitation",
+			"-j", "DROP") != 0 ||
+		    GUEST_ARP_EBTABLES("-I", "INPUT", "1", "-i", active_ifnames[i], "-p", "IPv6",
+			"--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "neighbour-advertisement",
+			"-j", "DROP") != 0)
+			goto fail;
 		while (GUEST_ARP_EBTABLES("-D", GUEST_ARP_SOURCE_CHAIN, "-i", active_ifnames[i],
 			"-p", "ipv4", "-j", "mark", "--mark-or", BIT_GUEST_IPV4,
 			"--mark-target", "CONTINUE") == 0)

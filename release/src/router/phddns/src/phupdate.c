@@ -95,7 +95,7 @@ static int StartDdnsPrivsep(PHGlobal *phglobal)
 {
 	int sockets[2], result;
 	ssize_t received;
-	pid_t child;
+	pid_t child, parent;
 	struct ddns_nvram_request request;
 
 	if (geteuid() != 0) return 0;
@@ -106,6 +106,7 @@ static int StartDdnsPrivsep(PHGlobal *phglobal)
 		close(sockets[1]);
 		return 0;
 	}
+	parent = getpid();
 	child = fork();
 	if (child < 0)
 	{
@@ -117,9 +118,6 @@ static int StartDdnsPrivsep(PHGlobal *phglobal)
 	{
 		close(sockets[0]);
 		ddns_nvram_socket = sockets[1];
-		/* Exit with the root broker instead of running on as an orphan. */
-		if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 || getppid() == 1)
-			_exit(1);
 		if (setgroups(0, NULL) != 0 || setgid(65534) != 0 || setuid(65534) != 0 ||
 			getuid() != 65534 || geteuid() != 65534 || getgid() != 65534 || getegid() != 65534 ||
 			prctl(PR_SET_NAME, "phddns", 0, 0, 0) != 0)
@@ -128,6 +126,10 @@ static int StartDdnsPrivsep(PHGlobal *phglobal)
 			ddns_nvram_socket = -1;
 			return 0;
 		}
+		/* Exit with the root broker instead of running on as an orphan. Set after
+		 * the uid change: changing credentials clears the parent-death signal. */
+		if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 || getppid() != parent)
+			_exit(1);
 		return 1;
 	}
 	close(sockets[1]);

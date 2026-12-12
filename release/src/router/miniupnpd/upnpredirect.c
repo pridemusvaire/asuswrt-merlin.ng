@@ -219,7 +219,7 @@ lease_file_remove(unsigned short eport, int proto)
 /* reload_from_lease_file()
  * read lease_file and add the rules contained
  */
-int reload_from_lease_file()
+int reload_from_lease_file(void)
 {
 	FILE * fd;
 	char * p;
